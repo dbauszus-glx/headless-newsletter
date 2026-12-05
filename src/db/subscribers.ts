@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { subscriberEmail } from '../subscriptions/input.js';
 import type { SqlExecutor } from './database.js';
 
 const statuses = [
@@ -8,13 +9,13 @@ const statuses = [
   'bounced',
   'complained',
 ] as const;
-const statusSchema = z.enum(statuses);
-const emailSchema = z.string().trim().toLowerCase().pipe(z.email().max(254));
+export const statusSchema = z.enum(statuses);
+
 const jsonObject = z.record(z.string(), z.json());
 const consentTimestampSchema = z.iso.datetime({ offset: true });
 const subscriberSchema = z
   .object({
-    email: emailSchema,
+    email: subscriberEmail,
     status: statusSchema,
     consent: z
       .object({ confirmedAt: consentTimestampSchema.optional() })
@@ -34,7 +35,7 @@ const searchSchema = pageSchema.extend({
   emailPrefix: z.string().trim().toLowerCase().min(1).max(254).optional(),
 });
 
-type Subscriber = {
+export type Subscriber = {
   id: string;
   data: z.output<typeof subscriberSchema>;
   created_at: Date;
@@ -80,7 +81,7 @@ export function createSubscriberRepository(db: SqlExecutor) {
     async getByEmail(email: string) {
       const [row] = await db.query<Subscriber>(
         `SELECT * FROM subscribers WHERE lower((data->>'email') COLLATE "C") = $1`,
-        [validated(emailSchema, email)],
+        [validated(subscriberEmail, email)],
       );
       return row ?? null;
     },
@@ -103,15 +104,53 @@ export function createSubscriberRepository(db: SqlExecutor) {
       return page(rows, options.limit);
     },
 
-    async updateMetadata(id: string, patch: unknown) {
+    async updateMetadata(
+      id: string,
+      patch: unknown,
+      audit?: { credentialId: string; requestId: string },
+    ) {
       const [row] = await db.query<Subscriber>(
-        `UPDATE subscribers
-         SET data = jsonb_set(data, '{metadata}', COALESCE(data->'metadata', '{}'::jsonb) || $2::jsonb),
-             updated_at = clock_timestamp()
-         WHERE id = $1 RETURNING *`,
-        [validated(z.uuid(), id), JSON.stringify(validated(jsonObject, patch))],
+        `WITH changed AS (
+           UPDATE subscribers
+           SET data = jsonb_set(data, '{metadata}', COALESCE(data->'metadata', '{}'::jsonb) || $2::jsonb),
+               updated_at = clock_timestamp()
+           WHERE id = $1 RETURNING *
+         ), logged AS (
+           INSERT INTO audit_events (data)
+           SELECT jsonb_build_object('action', 'subscribers.updateMetadata', 'outcome', 'allowed',
+             'credentialId', $3::uuid, 'requestId', $4::uuid, 'resourceId', id)
+           FROM changed WHERE $3::uuid IS NOT NULL
+         )
+         SELECT * FROM changed`,
+        [
+          validated(z.uuid(), id),
+          JSON.stringify(validated(jsonObject, patch)),
+          audit?.credentialId ?? null,
+          audit?.requestId ?? null,
+        ],
       );
       return row ?? null;
+    },
+
+    async history(id: string, input: z.input<typeof pageSchema> = {}) {
+      const { after, limit } = validated(pageSchema, input);
+      const rows = await db.query<{
+        id: string;
+        action: string | null;
+        channel: string | null;
+        source: string | null;
+        created_at: Date;
+      }>(
+        `SELECT id, data->>'action' AS action, data->>'channel' AS channel,
+                data->>'source' AS source, created_at
+         FROM subscription_events
+         WHERE subscriber_id = $1 AND ($2::uuid IS NULL OR (created_at, id) < (
+           SELECT created_at, id FROM subscription_events WHERE subscriber_id = $1 AND id = $2
+         ))
+         ORDER BY created_at DESC, id DESC LIMIT $3`,
+        [validated(z.uuid(), id), after ?? null, limit + 1],
+      );
+      return page(rows, limit);
     },
 
     async statistics() {

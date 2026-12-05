@@ -7,3 +7,4 @@
 - Use synthetic fixtures and mocked SES in routine tests. Keep the core app and unit tests runnable without a database. Never put credentials, recipient lists, tokens or subscriber metadata in source control, logs or CI artifacts.
 - Update OpenAPI, examples and operational docs when behaviour changes. Use the npm checks described in [CONTRIBUTING.md](CONTRIBUTING.md).
 - Enforce authentication and explicit permissions on the server. Treat API and future MCP callers as untrusted. Return plaintext tokens only in successful issuance responses and keep raw credentials, token hashes and request bodies out of logs and audits.
+- Keep subscription state changes on explicit POST actions. Preserve suppression, per-address cooldowns and atomic consent transitions. Keep token-bearing links and subscriber data out of logs, and never configure mock mail in production.

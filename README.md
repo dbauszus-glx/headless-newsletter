@@ -4,7 +4,7 @@ headless-newsletter is an open-source, agent-first newsletter distribution servi
 
 ## Project status
 
-The initial API runs locally and follows Vercel's zero-configuration Hono convention. It includes service information, liveness, database readiness and OpenAPI endpoints. Versioned PostgreSQL migrations, an internal JSONB subscriber repository and scoped credential administration are available. See the [roadmap](ROADMAP.md) for authenticated subscriber management, consent flows, SES, campaigns and MCP.
+The initial API runs locally and follows Vercel's zero-configuration Hono convention. It includes service information, liveness, database readiness and OpenAPI endpoints. Versioned PostgreSQL migrations, scoped credential administration and subscriber lifecycle endpoints are available. Confirmation delivery currently uses a development-only in-memory provider. See the [roadmap](ROADMAP.md) for SES, campaigns and MCP.
 
 The MVP covers consent, subscriber and campaign management, distribution, delivery events, agent tooling and Mailchimp migration. Editorial tools, a graphical admin dashboard, marketing automation, advertising, behavioural profiling, multi-tenancy, paid subscriptions, Kubernetes and Docker-based production deployment are outside scope.
 
@@ -100,6 +100,54 @@ npm --silent run credentials -- revoke --id '<credential-id>'
 ```
 
 See the [credential policy](SECURITY.md#credential-policy) for suggested scopes by client.
+
+## Subscriber lifecycle
+
+Apply the migrations explicitly before using these endpoints. The API uses double opt-in and keeps privacy-sensitive responses out of shared caches.
+
+| Method and path                              | Behaviour                                                                                                                                                                                                                                  |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `POST /api/v1/subscribe`                     | Request confirmation with `email`, explicit `consent`, and optional `source`. JSON also accepts a bounded `metadata` object for new subscribers. A valid request returns a generic `202`, including for duplicate or suppressed addresses. |
+| `GET /api/v1/confirm?token=…`                | Show an explicit confirmation form.                                                                                                                                                                                                        |
+| `POST /api/v1/confirm`                       | Consume the confirmation token, activate the subscription and record consent.                                                                                                                                                              |
+| `GET /api/v1/unsubscribe?token=…`            | Show an explicit unsubscribe form.                                                                                                                                                                                                         |
+| `POST /api/v1/unsubscribe`                   | Process withdrawal with a form or JSON `token`.                                                                                                                                                                                            |
+| `POST /api/v1/unsubscribe/one-click?token=…` | Process the RFC 8058 form field `List-Unsubscribe=One-Click`. Supports URL-encoded and multipart forms.                                                                                                                                    |
+
+Form submissions can navigate directly to the API. Copy [examples/subscribe.html](examples/subscribe.html) to an existing static site and replace the API origin. The API returns an accessible HTML result for standard form submissions. JSON clients can use:
+
+```sh
+curl -i http://127.0.0.1:3000/api/v1/subscribe \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"subscriber@example.test","consent":true,"source":"website"}'
+```
+
+Set the following in `.env.local` for a local development API with PostgreSQL:
+
+```dotenv
+SUBSCRIPTION_EMAIL_PROVIDER=mock
+SUBSCRIPTION_ORGANISATION=Example Newsletter
+SUBSCRIPTION_SENDER=news@example.test
+SUBSCRIPTION_PUBLIC_BASE_URL=http://127.0.0.1:3000
+```
+
+Use `npm run test:integration` with the isolated database to exercise signup through confirmation and withdrawal. The tests read links from the in-memory provider. The local provider retains up to 100 messages in-process and exposes no inbox endpoint. Production rejects mock configuration, and signup returns `503` until a real provider is integrated. Existing confirmation and unsubscribe links need only the database.
+
+Defaults are 24 hours for confirmation expiry, 900 seconds between confirmation requests for an address, 16 KiB per request body, 100 valid signup requests per database hour and 240 confirmation or unsubscribe requests per minute per action group. See [.env.example](.env.example) for overrides. Proof of consent requires confirmation. After withdrawal, a fresh request and confirmation are required. Bounced and complained records remain suppressed.
+
+### Subscriber administration
+
+Use a bearer credential with the exact scope listed below. Requests and responses are documented at `/api/v1/openapi.json`.
+
+| Method and path below `/api/v1/subscribers`                        | Scope                |
+| ------------------------------------------------------------------ | -------------------- |
+| `GET /` with optional `emailPrefix`, `status`, `limit` and `after` | `subscribers:read`   |
+| `GET /:id` or `GET /:id/history`                                   | `subscribers:read`   |
+| `GET /stats`                                                       | `subscribers:stats`  |
+| `PATCH /:id/metadata` with JSON `{"metadata":{…}}`                 | `subscribers:manage` |
+| `POST /:id/unsubscribe`                                            | `subscribers:manage` |
+
+Metadata patches merge top-level keys within `data.metadata`. Each submitted metadata object is limited to 8 KiB, six nested levels, and 512 values. Existing-row signup requests cannot overwrite metadata. The database caps the entire subscriber document at 64 KiB. Use `nextCursor` as the next request's `after` value. Subscriber and event listings cap `limit` at 100.
 
 ## Checks and build
 

@@ -8,11 +8,11 @@ Each milestone should be reviewable and verifiable before the next depends on it
 | 1. Foundation and Vercel | Implemented. Node.js 24, TypeScript, Hono, public API endpoints, tests, CI and a Vercel entry point are in place. Live deployment verification is pending. |
 | 2. PostgreSQL JSONB foundation | Implemented. Includes Neon HTTP, standard PostgreSQL, readiness, versioned migrations and the internal subscriber repository. Database integration tests verified on a dedicated Neon testing branch. |
 | 3. Authentication and authorisation | Implemented. Scoped bearer authentication, credential CLI and API, and append-only credential audits. |
-| Next. Subscriber lifecycle | Authorised subscriber operations, consent audit recording, double opt-in and both unsubscribe flows pass integration tests. |
-| 4. Campaigns and SES | Content and audience are immutable at approval. Idempotent creation and allowlisted test sends are verified with a fake SES transport. |
-| 5. Distribution and events | Concurrent workers, batch deadlines, crashes, ambiguous sends and verified bounce/complaint replay pass tests. Operators can pause, inspect and resume from durable state. |
-| 6. Agent and automation tools | Scoped CLI and MCP operations use the same rules as REST. GitHub Actions orchestrates batches over the API and production sends require independent human approval. |
-| 7. Migration and rollout | The Mailchimp CSV utility supports dry runs, preserves consent evidence and suppressions, and quarantines uncertain records for review. Deployment and recovery instructions are tested with synthetic data before production onboarding. |
+| 4. Subscriber lifecycle | Implemented. Double opt-in, withdrawal, scoped subscriber administration and audit history. Confirmation email uses a development mock pending a real provider. |
+| 5. Campaigns and SES | Content and audience are immutable at approval. Idempotent creation and allowlisted test sends are verified with a fake SES transport. |
+| 6. Distribution and events | Concurrent workers, batch deadlines, crashes, ambiguous sends and verified bounce/complaint replay pass tests. Operators can pause, inspect and resume from durable state. |
+| 7. Agent and automation tools | Scoped CLI and MCP operations use the same rules as REST. GitHub Actions orchestrates batches over the API and production sends require independent human approval. |
+| 8. Migration and rollout | The Mailchimp CSV utility supports dry runs, preserves consent evidence and suppressions, and quarantines uncertain records for review. Deployment and recovery instructions are tested with synthetic data before production onboarding. |
 
 ## Decisions for maintainers
 
