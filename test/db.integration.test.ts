@@ -529,6 +529,94 @@ describe('credential administration', () => {
     expect(JSON.stringify(events)).not.toContain(digest);
   });
 
+  it('denies revocation of a credential with scopes outside the caller permissions', async () => {
+    const caller = await credentials.create(
+      {
+        name: 'Synthetic limited manager',
+        scopes: ['credentials:manage'],
+        expiresAt: future(2),
+      },
+      context(),
+    );
+    const target = await credentials.create(
+      {
+        name: 'Synthetic privileged target',
+        scopes: ['credentials:manage', 'campaigns:approve'],
+        expiresAt: future(1),
+      },
+      context(),
+    );
+    if (!caller || !target) throw new Error('Expected synthetic credentials.');
+    const app = createApp({ NODE_ENV: 'test' }, undefined, credentials);
+    const response = await app.request(`${route}/${target.credential.id}`, {
+      method: 'DELETE',
+      headers: auth(caller.token),
+    });
+    expect(response.status).toBe(404);
+    expect(
+      (await app.request(route, { headers: auth(target.token) })).status,
+    ).toBe(200);
+    expect(
+      await db.query(
+        `SELECT data FROM audit_events WHERE data->>'requestId' = $1`,
+        [response.headers.get('X-Request-Id')],
+      ),
+    ).toEqual([
+      {
+        data: {
+          action: 'credentials.revoke',
+          outcome: 'denied',
+          credentialId: caller.credential.id,
+          requestId: response.headers.get('X-Request-Id'),
+          resourceId: target.credential.id,
+        },
+      },
+    ]);
+  });
+
+  it('rolls back rotation when an audit insert fails', async () => {
+    const issued = await credentials.create(
+      {
+        name: 'Synthetic failed rotation',
+        scopes: ['subscribers:stats'],
+        expiresAt: future(1),
+      },
+      context(),
+    );
+    if (!issued) throw new Error('Expected synthetic credential.');
+    const requestId = randomUUID();
+    await db.query(
+      `ALTER TABLE audit_events ADD CONSTRAINT reject_rotation_audit
+       CHECK (data->>'requestId' <> '${requestId}' OR data->>'action' <> 'credentials.revoke')`,
+    );
+    try {
+      await expect(
+        credentials.rotate(issued.credential.id, future(2), requestId),
+      ).rejects.toMatchObject({ code: '23514' });
+    } finally {
+      await db.query(
+        'ALTER TABLE audit_events DROP CONSTRAINT reject_rotation_audit',
+      );
+    }
+    expect(
+      await credentials.authenticate(
+        createHash('sha256').update(issued.token).digest('hex'),
+      ),
+    ).toMatchObject({ credentialId: issued.credential.id });
+    expect(
+      await db.query(
+        `SELECT id, revoked_at FROM credentials WHERE data->>'name' = $1`,
+        ['Synthetic failed rotation'],
+      ),
+    ).toEqual([{ id: issued.credential.id, revoked_at: null }]);
+    expect(
+      await db.query(
+        `SELECT data FROM audit_events WHERE data->>'requestId' = $1`,
+        [requestId],
+      ),
+    ).toEqual([]);
+  });
+
   it('permits only one concurrent rotation and revocation of a credential', async () => {
     const issued = await credentials.create(
       {
