@@ -35,6 +35,7 @@ describe('public API', () => {
       paths: {
         '/': { get: { operationId: 'getServiceInfo' } },
         '/api/v1/health': { get: { operationId: 'getHealth' } },
+        '/api/v1/ready': { get: { operationId: 'getReadiness' } },
         '/api/v1/openapi.json': { get: { operationId: 'getOpenApi' } },
       },
     });
@@ -54,17 +55,20 @@ describe('public API', () => {
     });
   });
 
-  it('returns a structured 404 for unknown routes', async () => {
-    const response = await createTestApp().request('/missing');
-    expect(response.status).toBe(404);
-    expect(await response.json()).toEqual({
-      error: {
-        code: 'NOT_FOUND',
-        message: 'Route not found.',
-        requestId: response.headers.get('x-request-id'),
-      },
-    });
-  });
+  it.each(['/missing', '/api/v1/subscribers'])(
+    'returns a structured 404 for %s',
+    async (path) => {
+      const response = await createTestApp().request(path);
+      expect(response.status).toBe(404);
+      expect(await response.json()).toEqual({
+        error: {
+          code: 'NOT_FOUND',
+          message: 'Route not found.',
+          requestId: response.headers.get('x-request-id'),
+        },
+      });
+    },
+  );
 
   it('returns a safe 500 and logs only allowlisted fields', async () => {
     const app = createApp({ NODE_ENV: 'production' });
@@ -118,4 +122,44 @@ describe('public API', () => {
     const local = await createTestApp().request('/');
     expect(local.headers.has('strict-transport-security')).toBe(false);
   });
+});
+
+describe('database readiness', () => {
+  it('checks the database only on the readiness route', async () => {
+    const probe = vi.fn(async () => {});
+    const app = createApp({ NODE_ENV: 'test' }, probe);
+    expect((await app.request('/api/v1/health')).status).toBe(200);
+    expect(probe).not.toHaveBeenCalled();
+    const response = await app.request('/api/v1/ready');
+    expect(response.status).toBe(200);
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    expect(await response.json()).toEqual({ status: 'ready' });
+    expect(probe).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    undefined,
+    async () => {
+      throw new Error('private database credentials');
+    },
+  ])(
+    'returns only a generic 503 when the database is unavailable',
+    async (probe) => {
+      const app = createApp({ NODE_ENV: 'test' }, probe);
+      const response = await app.request('/api/v1/ready');
+      expect(response.status).toBe(503);
+      expect(response.headers.get('cache-control')).toBe('no-store');
+      expect(await response.json()).toEqual({
+        error: {
+          code: 'NOT_READY',
+          message: 'The application is not ready.',
+          requestId: response.headers.get('x-request-id'),
+        },
+      });
+      expect(JSON.stringify(vi.mocked(console.error).mock.calls)).not.toContain(
+        'credentials',
+      );
+      expect((await app.request('/api/v1/health')).status).toBe(200);
+    },
+  );
 });

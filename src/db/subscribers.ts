@@ -1,0 +1,146 @@
+import { z } from 'zod';
+import type { SqlExecutor } from './database.js';
+
+const statuses = [
+  'pending',
+  'subscribed',
+  'unsubscribed',
+  'bounced',
+  'complained',
+] as const;
+const statusSchema = z.enum(statuses);
+const emailSchema = z.string().trim().toLowerCase().pipe(z.email().max(254));
+const jsonObject = z.record(z.string(), z.json());
+const subscriberSchema = z
+  .object({
+    email: emailSchema,
+    status: statusSchema,
+    consent: z
+      .object({ confirmedAt: z.iso.datetime({ offset: true }).optional() })
+      .catchall(z.json())
+      .optional(),
+    preferences: jsonObject.optional(),
+    metadata: jsonObject.optional(),
+  })
+  .catchall(z.json());
+
+const pageSchema = z.object({
+  after: z.uuid().optional(),
+  limit: z.int().min(1).max(100).default(50),
+});
+const searchSchema = pageSchema.extend({
+  status: statusSchema.optional(),
+  emailPrefix: z.string().trim().toLowerCase().min(1).max(254).optional(),
+});
+
+type Subscriber = {
+  id: string;
+  data: z.output<typeof subscriberSchema>;
+  created_at: Date;
+  updated_at: Date;
+};
+type Recipient = { id: string; email: string };
+type Status = z.output<typeof statusSchema>;
+
+function validated<T>(schema: z.ZodType<T>, value: unknown): T {
+  const parsed = schema.safeParse(value);
+  if (!parsed.success) throw new Error('Invalid subscriber input.');
+  return parsed.data;
+}
+
+function page<T extends { id: string }>(rows: T[], limit: number) {
+  const items = rows.slice(0, limit);
+  return {
+    items,
+    nextCursor: rows.length > limit ? (items.at(-1)?.id ?? null) : null,
+  };
+}
+
+export function createSubscriberRepository(db: SqlExecutor) {
+  return {
+    async create(input: unknown) {
+      const data = validated(subscriberSchema, input);
+      const [row] = await db.query<Subscriber>(
+        'INSERT INTO subscribers (data) VALUES ($1::jsonb) RETURNING *',
+        [JSON.stringify(data)],
+      );
+      if (!row) throw new Error('Subscriber insert returned no row.');
+      return row;
+    },
+
+    async getById(id: string) {
+      const [row] = await db.query<Subscriber>(
+        'SELECT * FROM subscribers WHERE id = $1',
+        [validated(z.uuid(), id)],
+      );
+      return row ?? null;
+    },
+
+    async getByEmail(email: string) {
+      const [row] = await db.query<Subscriber>(
+        `SELECT * FROM subscribers WHERE lower((data->>'email') COLLATE "C") = $1`,
+        [validated(emailSchema, email)],
+      );
+      return row ?? null;
+    },
+
+    async search(input: z.input<typeof searchSchema> = {}) {
+      const options = validated(searchSchema, input);
+      const rows = await db.query<Subscriber>(
+        `SELECT * FROM subscribers
+         WHERE ($1::uuid IS NULL OR id > $1)
+           AND ($2::text IS NULL OR data->>'status' = $2)
+           AND ($3::text IS NULL OR starts_with(lower((data->>'email') COLLATE "C"), $3))
+         ORDER BY id LIMIT $4`,
+        [
+          options.after ?? null,
+          options.status ?? null,
+          options.emailPrefix ?? null,
+          options.limit + 1,
+        ],
+      );
+      return page(rows, options.limit);
+    },
+
+    async updateMetadata(id: string, patch: unknown) {
+      const [row] = await db.query<Subscriber>(
+        `UPDATE subscribers
+         SET data = jsonb_set(data, '{metadata}', COALESCE(data->'metadata', '{}'::jsonb) || $2::jsonb),
+             updated_at = clock_timestamp()
+         WHERE id = $1 RETURNING *`,
+        [validated(z.uuid(), id), JSON.stringify(validated(jsonObject, patch))],
+      );
+      return row ?? null;
+    },
+
+    async statistics() {
+      const rows = await db.query<{ status: Status; count: string }>(
+        `SELECT data->>'status' AS status, count(*)::text AS count
+         FROM subscribers GROUP BY 1`,
+      );
+      const counts: Record<Status, number> = {
+        pending: 0,
+        subscribed: 0,
+        unsubscribed: 0,
+        bounced: 0,
+        complained: 0,
+      };
+      for (const row of rows) counts[row.status] = Number(row.count);
+      return counts;
+    },
+
+    async eligibleRecipients(input: z.input<typeof pageSchema> = {}) {
+      const { after, limit } = validated(pageSchema, input);
+      const rows = await db.query<Recipient>(
+        `SELECT id, lower((data->>'email') COLLATE "C") AS email FROM subscribers
+         WHERE data->>'status' = 'subscribed'
+           AND jsonb_typeof(data #> '{consent,confirmedAt}') = 'string'
+           AND data #>> '{consent,confirmedAt}' <> ''
+           AND ($1::uuid IS NULL OR id > $1)
+         ORDER BY id LIMIT $2`,
+        [after ?? null, limit + 1],
+      );
+      return page(rows, limit);
+    },
+  };
+}

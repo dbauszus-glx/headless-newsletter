@@ -3,6 +3,7 @@ import pkg from '../package.json' with { type: 'json' };
 
 export const serviceInfo = { name: pkg.name, version: pkg.version };
 export const healthPath = '/api/v1/health';
+export const readinessPath = '/api/v1/ready';
 export const openApiPath = '/api/v1/openapi.json';
 
 export const serviceSchema = z.object({
@@ -12,7 +13,7 @@ export const serviceSchema = z.object({
 export const healthSchema = z.object({ status: z.literal('ok') });
 const errorSchema = z.object({
   error: z.object({
-    code: z.enum(['INVALID_QUERY', 'NOT_FOUND', 'INTERNAL_ERROR']),
+    code: z.enum(['INVALID_QUERY', 'NOT_FOUND', 'INTERNAL_ERROR', 'NOT_READY']),
     message: z.string(),
     requestId: z.uuid(),
   }),
@@ -64,6 +65,23 @@ export const openApi = {
           ),
           400: jsonResponse(
             'Unexpected query parameters.',
+            z.toJSONSchema(errorSchema),
+          ),
+          500: internalError,
+        },
+      },
+    },
+    [readinessPath]: {
+      get: {
+        operationId: 'getReadiness',
+        description: 'Checks database connectivity. Results are not cacheable.',
+        responses: {
+          200: jsonResponse(
+            'The database is reachable.',
+            z.toJSONSchema(z.object({ status: z.literal('ready') })),
+          ),
+          503: jsonResponse(
+            'The application is not ready.',
             z.toJSONSchema(errorSchema),
           ),
           500: internalError,

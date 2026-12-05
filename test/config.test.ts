@@ -29,3 +29,49 @@ describe('configuration', () => {
     },
   );
 });
+
+describe('database configuration', () => {
+  it('allows startup without a database', () => {
+    expect(readConfig({ DATABASE_URL: '' }).DATABASE_URL).toBeUndefined();
+  });
+
+  it.each(['postgres', 'postgresql'])('accepts %s URLs', (scheme) => {
+    const url = `${scheme}://example_user:example_password@localhost/db?sslmode=require`;
+    expect(
+      readConfig({ DATABASE_URL: url, DATABASE_DRIVER: 'postgres' }),
+    ).toMatchObject({
+      DATABASE_URL: url,
+      DATABASE_DRIVER: 'postgres',
+    });
+  });
+
+  it.each([
+    'sensitive',
+    'https://example_user:sensitive@example.test/db',
+    'postgresql://example.test/db',
+    'postgresql://example_user:sensitive@example.test/',
+    'postgresql://example_user:bad%encoding@example.test/db',
+  ])('rejects malformed database URLs with a safe message', (url) => {
+    expect(() => readConfig({ DATABASE_URL: url })).toThrow(
+      /^Invalid configuration: DATABASE_URL must be a PostgreSQL connection URL\.$/,
+    );
+  });
+
+  it('rejects unknown drivers', () => {
+    expect(() => readConfig({ DATABASE_DRIVER: 'sensitive' })).toThrow(
+      /^Invalid configuration: DATABASE_DRIVER must be neon or postgres\.$/,
+    );
+  });
+});
+
+it('validates the direct migration URL independently', () => {
+  const direct = 'postgresql://test@localhost/isolated';
+  expect(readConfig({ DATABASE_URL_DIRECT: direct })).toMatchObject({
+    DATABASE_URL_DIRECT: direct,
+  });
+  expect(() =>
+    readConfig({ DATABASE_URL_DIRECT: 'private-invalid-value' }),
+  ).toThrow(
+    /^Invalid configuration: DATABASE_URL_DIRECT must be a PostgreSQL connection URL\.$/,
+  );
+});

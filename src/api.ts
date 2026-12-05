@@ -5,11 +5,21 @@ import { secureHeaders } from 'hono/secure-headers';
 import { validator } from 'hono/validator';
 import { z } from 'zod';
 import type { readConfig } from './config.js';
-import { healthPath, openApi, openApiPath, serviceInfo } from './openapi.js';
+import { createDatabaseProbe } from './db/database.js';
+import {
+  healthPath,
+  openApi,
+  openApiPath,
+  readinessPath,
+  serviceInfo,
+} from './openapi.js';
 
 const healthQuerySchema = z.strictObject({});
 
-export function createApp(config: ReturnType<typeof readConfig>) {
+export function createApp(
+  config: ReturnType<typeof readConfig>,
+  probe = createDatabaseProbe(config.DATABASE_URL, config.DATABASE_DRIVER),
+) {
   const app = new Hono<{ Variables: RequestIdVariables }>();
 
   app.use(requestId({ headerName: '' }));
@@ -58,6 +68,27 @@ export function createApp(config: ReturnType<typeof readConfig>) {
     }),
     (c) => c.json({ status: 'ok' }),
   );
+  app.get(readinessPath, async (c) => {
+    c.header('Cache-Control', 'no-store');
+    try {
+      if (probe) {
+        await probe();
+        return c.json({ status: 'ready' }, 200);
+      }
+    } catch {
+      // Provider and driver errors can contain sensitive configuration.
+    }
+    return c.json(
+      {
+        error: {
+          code: 'NOT_READY',
+          message: 'The application is not ready.',
+          requestId: c.var.requestId,
+        },
+      },
+      503,
+    );
+  });
   app.get(openApiPath, (c) => c.json(openApi));
 
   app.notFound((c) =>

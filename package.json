@@ -14,17 +14,23 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
-    "build": "tsc -p tsconfig.build.json"
+    "test": "vitest run --exclude \"**/*.integration.test.ts\"",
+    "build": "tsc -p tsconfig.build.json",
+    "test:integration": "node --env-file-if-exists=.env.test.local node_modules/vitest/vitest.mjs run test/db.integration.test.ts",
+    "db:migrate": "node --env-file-if-exists=.env.local --import tsx src/db/migrate.ts apply",
+    "db:status": "node --env-file-if-exists=.env.local --import tsx src/db/migrate.ts status"
   },
   "dependencies": {
     "@hono/node-server": "^2.1.11",
+    "@neondatabase/serverless": "^1.2.2",
     "hono": "^4.13.23",
+    "pg": "^8.23.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@types/node": "^24.19.4",
+    "@types/pg": "^8.23.1",
     "eslint": "^10.16.0",
     "prettier": "^3.10.2",
     "tsx": "^4.23.15",
