@@ -2,9 +2,10 @@
 
 Each milestone should be reviewable and verifiable before the next depends on it.
 
-| Milestone | Ready when |
+<!-- prettier-ignore -->
+| Milestone | Status or completion criteria |
 | --- | --- |
-| 1. Foundation and Vercel | Foundation docs reviewed. A later PR adds the npm/TypeScript/Hono scaffold, health endpoint, OpenAPI, CI and a non-sending deployment path. |
+| 1. Foundation and Vercel | Implemented. Node.js 24, TypeScript, Hono, public API endpoints, tests, CI and a Vercel entry point are in place. Live deployment verification is pending. |
 | 2. Subscriber lifecycle | Neon migrations, JSONB subscriber CRUD, scoped API authentication, audit events, double opt-in and both unsubscribe flows pass integration tests. |
 | 3. Campaigns and SES | Content and audience are immutable at approval. Idempotent creation and allowlisted test sends are verified with a fake SES transport. |
 | 4. Distribution and events | Concurrent workers, batch deadlines, crashes, ambiguous sends and verified bounce/complaint replay pass tests. Operators can pause, inspect and resume from durable state. |
@@ -13,7 +14,7 @@ Each milestone should be reviewable and verifiable before the next depends on it
 
 ## Decisions for maintainers
 
-- Choose the Vercel plan, region and effective runtime limits. Set a rollout time target and batch budget against measured latency.
+- Choose the Vercel plan, region and effective runtime limits before distribution. Set a rollout time target and batch budget against measured latency.
 - Choose the SES region, sender domain, production quota targets and who can resolve ambiguous attempts.
 - Decide who can approve production campaigns, which GitHub environment protections to use and where to keep the approval record.
 - Confirm canonical email rules, acceptable Mailchimp consent evidence and retention periods, including the minimum suppression record to retain after deletion.
