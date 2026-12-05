@@ -11,12 +11,13 @@ const statuses = [
 const statusSchema = z.enum(statuses);
 const emailSchema = z.string().trim().toLowerCase().pipe(z.email().max(254));
 const jsonObject = z.record(z.string(), z.json());
+const consentTimestampSchema = z.iso.datetime({ offset: true });
 const subscriberSchema = z
   .object({
     email: emailSchema,
     status: statusSchema,
     consent: z
-      .object({ confirmedAt: z.iso.datetime({ offset: true }).optional() })
+      .object({ confirmedAt: consentTimestampSchema.optional() })
       .catchall(z.json())
       .optional(),
     preferences: jsonObject.optional(),
@@ -131,8 +132,10 @@ export function createSubscriberRepository(db: SqlExecutor) {
 
     async eligibleRecipients(input: z.input<typeof pageSchema> = {}) {
       const { after, limit } = validated(pageSchema, input);
-      const rows = await db.query<Recipient>(
-        `SELECT id, lower((data->>'email') COLLATE "C") AS email FROM subscribers
+      const rows = await db.query<Recipient & { confirmed_at: string }>(
+        `SELECT id, lower((data->>'email') COLLATE "C") AS email,
+                data #>> '{consent,confirmedAt}' AS confirmed_at
+         FROM subscribers
          WHERE data->>'status' = 'subscribed'
            AND jsonb_typeof(data #> '{consent,confirmedAt}') = 'string'
            AND data #>> '{consent,confirmedAt}' <> ''
@@ -140,7 +143,15 @@ export function createSubscriberRepository(db: SqlExecutor) {
          ORDER BY id LIMIT $2`,
         [after ?? null, limit + 1],
       );
-      return page(rows, limit);
+      const recipients = rows.flatMap(({ id, email, confirmed_at }) =>
+        consentTimestampSchema.safeParse(confirmed_at).success
+          ? [{ id, email }]
+          : [],
+      );
+      const result = page(recipients, limit);
+      return result.nextCursor || rows.length <= limit
+        ? result
+        : { ...result, nextCursor: rows.at(-1)?.id ?? null };
     },
   };
 }

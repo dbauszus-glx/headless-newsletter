@@ -241,6 +241,28 @@ describe('PostgreSQL foundation', () => {
     );
   });
 
+  it('excludes direct-SQL subscribers with malformed consent timestamps', async () => {
+    const [row] = await db.query<{ id: string }>(
+      'INSERT INTO subscribers (data) VALUES ($1::jsonb) RETURNING id',
+      [
+        JSON.stringify({
+          email: 'malformed-consent@example.test',
+          status: 'subscribed',
+          consent: { confirmedAt: 'not-a-date' },
+        }),
+      ],
+    );
+    if (!row)
+      throw new Error('Malformed-consent fixture insert returned no row.');
+
+    const recipients = await subscribers.eligibleRecipients({ limit: 100 });
+
+    expect(recipients.items).not.toContainEqual({
+      id: row.id,
+      email: 'malformed-consent@example.test',
+    });
+  });
+
   it('merges simultaneous metadata writes and treats SQL-looking values as data', async () => {
     const row = await subscribers.getByEmail('alice@example.test');
     if (!row) throw new Error('Missing synthetic subscriber.');

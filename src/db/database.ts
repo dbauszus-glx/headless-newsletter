@@ -64,6 +64,10 @@ export function createPostgresDatabase(config: PoolConfig) {
     ): Promise<T> {
       const client = await pool.connect();
       let discard = false;
+      const onClientError = () => {
+        discard = true;
+      };
+      client.on('error', onClientError);
       try {
         await client.query('BEGIN');
         const result = await work({
@@ -86,6 +90,7 @@ export function createPostgresDatabase(config: PoolConfig) {
         }
         throw error;
       } finally {
+        client.removeListener('error', onClientError);
         client.release(discard);
       }
     },
