@@ -6,7 +6,8 @@ Each milestone should be reviewable and verifiable before the next depends on it
 | Milestone | Status or completion criteria |
 | --- | --- |
 | 1. Foundation and Vercel | Implemented. Node.js 24, TypeScript, Hono, public API endpoints, tests, CI and a Vercel entry point are in place. Live deployment verification is pending. |
-| 2. Subscriber lifecycle | Neon migrations, JSONB subscriber CRUD, scoped API authentication, audit events, double opt-in and both unsubscribe flows pass integration tests. |
+| 2. PostgreSQL JSONB foundation | Implemented. Includes Neon HTTP, standard PostgreSQL, readiness, versioned migrations and the internal subscriber repository. Hosted Neon verification is pending. |
+| Next. Subscriber lifecycle | Scoped API authentication, authorised subscriber operations, audit recording, double opt-in and both unsubscribe flows pass integration tests. |
 | 3. Campaigns and SES | Content and audience are immutable at approval. Idempotent creation and allowlisted test sends are verified with a fake SES transport. |
 | 4. Distribution and events | Concurrent workers, batch deadlines, crashes, ambiguous sends and verified bounce/complaint replay pass tests. Operators can pause, inspect and resume from durable state. |
 | 5. Agent and automation tools | Scoped CLI and MCP operations use the same rules as REST. GitHub Actions orchestrates batches over the API and production sends require independent human approval. |
@@ -17,5 +18,5 @@ Each milestone should be reviewable and verifiable before the next depends on it
 - Choose the Vercel plan, region and effective runtime limits before distribution. Set a rollout time target and batch budget against measured latency.
 - Choose the SES region, sender domain, production quota targets and who can resolve ambiguous attempts.
 - Decide who can approve production campaigns, which GitHub environment protections to use and where to keep the approval record.
-- Confirm canonical email rules, acceptable Mailchimp consent evidence and retention periods, including the minimum suppression record to retain after deletion.
+- Validate the current trim-and-lowercase email policy against migration data. Agree on acceptable Mailchimp consent evidence and retention periods, including the minimum suppression record to retain after deletion.
 - Confirm local stdio MCP for the first release and which remote clients and OAuth issuer, if any, the project should support.

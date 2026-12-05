@@ -2,7 +2,10 @@ import { serve } from '@hono/node-server';
 import { createApp } from './api.js';
 import { readConfig, readPort } from './config.js';
 
-const config = readConfig({ NODE_ENV: process.env.NODE_ENV ?? 'development' });
+const config = readConfig({
+  ...process.env,
+  NODE_ENV: process.env.NODE_ENV ?? 'development',
+});
 const port = readPort(process.env.PORT);
 
 serve(
