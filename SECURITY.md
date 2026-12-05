@@ -1,0 +1,12 @@
+# Security and privacy
+
+Report vulnerabilities privately using [GitHub private vulnerability reporting](https://github.com/dbauszus-glx/headless-newsletter/security) if enabled. Otherwise request a private contact from the maintainers before sharing technical details. Keep personal data and secrets out of public reports.
+
+- Generate high-entropy API credentials, store only their hashes, and enforce scope, expiry and revocation for each privileged call. Use separate identities for operators, automation and agents. Audit credential lifecycle, privileged changes and delivery decisions through an append-only event log. The runtime role must have no update or delete access to audit rows.
+- Confirm subscriptions with a random, hashed, expiring, single-use token. Redeem it and record consent in one transaction. Use a confirmation page with an explicit POST so link previews cannot grant consent. Return generic signup responses and apply durable rate limits by source and recipient, with a trusted proxy configuration.
+- Offer a visible unsubscribe link and RFC 8058 one-click unsubscribe over HTTPS. The one-click POST accepts `List-Unsubscribe=One-Click` without login or additional interaction. DKIM must cover both list headers. Use an opaque, purpose-bound capability with no address in the URL. Repeated requests succeed harmlessly, and a GET alone must never unsubscribe.
+- Verify SNS signatures before processing messages. Enforce the expected topic ARN and validate signing certificate URLs before fetching, with HTTPS and a strict AWS SNS host allowlist. Confirm only expected subscriptions through a controlled flow. Deduplicate notifications and suppress hard bounces and complaints immediately.
+- Keep production sending disabled by default. Require a privileged human to approve the immutable campaign revision and audience. Restrict test sends to approved addresses. Treat submitted campaign content and stored metadata as untrusted, including when shown to agents.
+- Minimise personal data in REST and MCP responses, logs, webhook storage and audit records. Use opaque identifiers and aggregate counts where possible. Redact token-bearing URLs and provider payloads. Disable open and click tracking by default. Define retention and deletion rules for subscriber, suppression, consent and audit records before production.
+
+[Amazon SNS signature verification](https://docs.aws.amazon.com/sns/latest/dg/sns-verify-signature-of-message.html) · [RFC 8058](https://www.rfc-editor.org/rfc/rfc8058.html)
