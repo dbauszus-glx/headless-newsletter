@@ -18,7 +18,8 @@
     "build": "tsc -p tsconfig.build.json",
     "test:integration": "node --env-file-if-exists=.env.test.local node_modules/vitest/vitest.mjs run test/db.integration.test.ts",
     "db:migrate": "node --env-file-if-exists=.env.local --import tsx src/db/migrate.ts apply",
-    "db:status": "node --env-file-if-exists=.env.local --import tsx src/db/migrate.ts status"
+    "db:status": "node --env-file-if-exists=.env.local --import tsx src/db/migrate.ts status",
+    "credentials": "node --env-file-if-exists=.env.local --import tsx src/auth/cli.ts"
   },
   "dependencies": {
     "@hono/node-server": "^2.1.11",

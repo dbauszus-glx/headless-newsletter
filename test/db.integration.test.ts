@@ -1,8 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createHash } from 'node:crypto';
+import { createApp } from '../src/api.js';
+import { createCredentialRepository } from '../src/auth/credentials.js';
+import { bearerDigest, generateToken } from '../src/auth/tokens.js';
 import { readConfig } from '../src/config.js';
 import { createPostgresDatabase } from '../src/db/database.js';
 import { runMigrations } from '../src/db/migrations.js';
@@ -44,6 +48,11 @@ const db = createPostgresDatabase({
 });
 const subscribers = createSubscriberRepository(db);
 const directory = new URL('../migrations/', import.meta.url);
+const migrationNames = (await readdir(directory))
+  .filter((name) => name.endsWith('.sql'))
+  .sort();
+const pending = migrationNames.map((name) => ({ name, status: 'pending' }));
+const applied = migrationNames.map((name) => ({ name, status: 'applied' }));
 let created = false;
 
 beforeAll(async () => {
@@ -70,9 +79,7 @@ afterAll(async () => {
 
 describe('PostgreSQL foundation', () => {
   it('reports pending on an empty schema and records one concurrent migration', async () => {
-    expect(await runMigrations(db, directory, 'status')).toEqual([
-      { name: '0001_initial.sql', status: 'pending' },
-    ]);
+    expect(await runMigrations(db, directory, 'status')).toEqual(pending);
     expect(
       await db.query("SELECT to_regclass('schema_migrations') AS relation"),
     ).toEqual([{ relation: null }]);
@@ -81,22 +88,19 @@ describe('PostgreSQL foundation', () => {
       runMigrations(db, directory, 'apply'),
     ]);
     expect(
-      results
-        .flat()
-        .map(({ status }) => status)
-        .sort(),
-    ).toEqual(['applied', 'applied now']);
-    expect(await runMigrations(db, directory, 'apply')).toEqual([
-      { name: '0001_initial.sql', status: 'applied' },
-    ]);
+      results.flat().filter(({ status }) => status === 'applied now'),
+    ).toHaveLength(migrationNames.length);
+    expect(await runMigrations(db, directory, 'apply')).toEqual(applied);
     expect(
-      await db.query('SELECT name, checksum FROM schema_migrations'),
-    ).toEqual([
-      {
-        name: '0001_initial.sql',
+      await db.query(
+        'SELECT name, checksum FROM schema_migrations ORDER BY name',
+      ),
+    ).toEqual(
+      migrationNames.map((name) => ({
+        name,
         checksum: expect.stringMatching(/^[a-f0-9]{64}$/),
-      },
-    ]);
+      })),
+    );
   });
 
   it('detects modified files and rolls back pending migrations together', async () => {
@@ -110,24 +114,29 @@ describe('PostgreSQL foundation', () => {
       await expect(runMigrations(db, scratch, 'status')).rejects.toThrow(
         'checksum differs',
       );
-      await writeFile(join(scratch, '0001_initial.sql'), original);
+      for (const name of migrationNames) {
+        await writeFile(
+          join(scratch, name),
+          await readFile(new URL(name, directory)),
+        );
+      }
       await writeFile(
-        join(scratch, '0002_table.sql'),
+        join(scratch, '9000_table.sql'),
         'CREATE TABLE should_rollback (id int);',
       );
       await writeFile(
-        join(scratch, '0003_invalid.sql'),
+        join(scratch, '9001_invalid.sql'),
         'SELECT missing_column FROM should_rollback;',
       );
       await expect(runMigrations(db, scratch, 'apply')).rejects.toThrow(
-        '0003_invalid.sql (SQLSTATE 42703)',
+        '9001_invalid.sql (SQLSTATE 42703)',
       );
       expect(
         await db.query("SELECT to_regclass('should_rollback') AS relation"),
       ).toEqual([{ relation: null }]);
-      expect(await db.query('SELECT name FROM schema_migrations')).toEqual([
-        { name: '0001_initial.sql' },
-      ]);
+      expect(
+        await db.query('SELECT name FROM schema_migrations ORDER BY name'),
+      ).toEqual(migrationNames.map((name) => ({ name })));
     } finally {
       await rm(scratch, { recursive: true, force: true });
     }
@@ -385,5 +394,198 @@ describe('PostgreSQL foundation', () => {
       [subscriber.id, expired],
     );
     expect(await db.query(consume, [expired])).toEqual([]);
+  });
+});
+
+describe('credential administration', () => {
+  const credentials = createCredentialRepository(db);
+  const future = (hours: number) =>
+    new Date(Date.now() + hours * 3600000).toISOString();
+  const context = () => ({ actorId: null, requestId: randomUUID() });
+  const route = '/api/v1/credentials';
+  const auth = (token: string) => ({ Authorization: `Bearer ${token}` });
+
+  it('authenticates by hash, tracks use, and rejects expired and revoked credentials', async () => {
+    const issued = await credentials.create(
+      {
+        name: 'Synthetic admin',
+        scopes: ['credentials:manage'],
+        expiresAt: future(2),
+      },
+      context(),
+    );
+    if (!issued) throw new Error('Expected synthetic credential.');
+    const digest = createHash('sha256').update(issued.token).digest('hex');
+    expect(
+      await db.query(
+        "SELECT encode(token_hash, 'hex') AS digest, data FROM credentials WHERE id = $1",
+        [issued.credential.id],
+      ),
+    ).toEqual([{ digest, data: { name: 'Synthetic admin' } }]);
+    expect(issued.credential.lastUsedAt).toBeNull();
+    expect(await credentials.authenticate(digest)).toEqual({
+      credentialId: issued.credential.id,
+      scopes: ['credentials:manage'],
+    });
+    expect(
+      (await credentials.list(context())).find(
+        ({ id }) => id === issued.credential.id,
+      )?.lastUsedAt,
+    ).toBeInstanceOf(Date);
+    const expired = generateToken();
+    await db.query(
+      `INSERT INTO credentials (token_hash, scopes, expires_at, created_at)
+       VALUES (decode($1, 'hex'), ARRAY['credentials:manage'], now() - interval '1 hour', now() - interval '2 hours')`,
+      [expired.digest],
+    );
+    const app = createApp({ NODE_ENV: 'test' }, undefined, credentials);
+    expect(
+      (await app.request(route, { headers: auth(issued.token) })).status,
+    ).toBe(200);
+    expect(await credentials.revoke(issued.credential.id, context())).toBe(
+      true,
+    );
+    for (const token of [expired.token, issued.token, generateToken().token]) {
+      const response = await app.request(route, { headers: auth(token) });
+      expect(response.status).toBe(401);
+      expect((await response.json()).error.code).toBe('UNAUTHENTICATED');
+    }
+  });
+
+  it('audits authenticated operations and denies scope and lifetime escalation', async () => {
+    const issuer = await credentials.create(
+      {
+        name: 'Synthetic issuer',
+        scopes: ['credentials:manage', 'campaigns:create'],
+        expiresAt: future(2),
+      },
+      context(),
+    );
+    if (!issuer) throw new Error('Expected synthetic issuer.');
+    const app = createApp({ NODE_ENV: 'test' }, undefined, credentials);
+    const create = (scopes: string[], expiresAt: string) =>
+      app.request(route, {
+        method: 'POST',
+        headers: { ...auth(issuer.token), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Synthetic editorial agent',
+          scopes,
+          expiresAt,
+        }),
+      });
+    expect((await create(['campaigns:approve'], future(1))).status).toBe(403);
+    expect((await create(['campaigns:create'], future(3))).status).toBe(403);
+    const response = await create(['campaigns:create'], future(1));
+    expect(response.status).toBe(201);
+    expect(response.headers.get('Cache-Control')).toBe('no-store');
+    const child = await response.json();
+    const revoked = await app.request(`${route}/${child.credential.id}`, {
+      method: 'DELETE',
+      headers: auth(issuer.token),
+    });
+    expect(revoked.status).toBe(204);
+    const list = await app.request(route, { headers: auth(issuer.token) });
+    expect(list.status).toBe(200);
+    const digest = bearerDigest(`Bearer ${child.token}`);
+    const listBody = await list.text();
+    expect(listBody).not.toContain(child.token);
+    expect(listBody).not.toContain(digest);
+    const events = await db.query(
+      `SELECT data, created_at FROM audit_events WHERE data->>'credentialId' = $1`,
+      [issuer.credential.id],
+    );
+    expect(events).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          data: expect.objectContaining({
+            action: 'credentials.create',
+            outcome: 'allowed',
+            resourceId: child.credential.id,
+            requestId: response.headers.get('X-Request-Id'),
+          }),
+          created_at: expect.any(Date),
+        }),
+        expect.objectContaining({
+          data: expect.objectContaining({
+            action: 'credentials.create',
+            outcome: 'denied',
+          }),
+        }),
+        expect.objectContaining({
+          data: expect.objectContaining({
+            action: 'credentials.revoke',
+            outcome: 'allowed',
+          }),
+        }),
+        expect.objectContaining({
+          data: expect.objectContaining({
+            action: 'credentials.list',
+            outcome: 'allowed',
+          }),
+        }),
+      ]),
+    );
+    expect(JSON.stringify(events)).not.toContain(child.token);
+    expect(JSON.stringify(events)).not.toContain(digest);
+  });
+
+  it('permits only one concurrent rotation and revocation of a credential', async () => {
+    const issued = await credentials.create(
+      {
+        name: 'Synthetic rotation',
+        scopes: ['subscribers:stats'],
+        expiresAt: future(1),
+      },
+      context(),
+    );
+    if (!issued) throw new Error('Expected synthetic credential.');
+    const rotations = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        credentials.rotate(issued.credential.id, future(2), randomUUID()),
+      ),
+    );
+    const replacements = rotations.filter((item) => item !== null);
+    expect(replacements).toHaveLength(1);
+    const replacement = replacements[0];
+    if (!replacement) throw new Error('Expected replacement.');
+    expect(replacement.credential).toMatchObject({
+      name: 'Synthetic rotation',
+      scopes: ['subscribers:stats'],
+    });
+    expect(
+      await credentials.authenticate(
+        createHash('sha256').update(issued.token).digest('hex'),
+      ),
+    ).toBeNull();
+    expect(
+      await credentials.authenticate(
+        createHash('sha256').update(replacement.token).digest('hex'),
+      ),
+    ).toMatchObject({ credentialId: replacement.credential.id });
+    const results = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        credentials.revoke(replacement.credential.id, context()),
+      ),
+    );
+    expect(results.filter(Boolean)).toHaveLength(1);
+  });
+
+  it('shares a durable fixed-window budget for authentication failure audit events', async () => {
+    await db.query('DELETE FROM auth_failure_audit_window');
+    const requestIds: string[] = Array.from({ length: 25 }, () => randomUUID());
+    await Promise.all(
+      requestIds.map((id) => credentials.auditAuthenticationFailure(id)),
+    );
+    const rows = await db.query<{ count: number }>(
+      `SELECT count(*)::int AS count FROM audit_events
+       WHERE data->>'action' = 'authentication' AND data->>'requestId' IN
+         (SELECT jsonb_array_elements_text($1::jsonb))
+       GROUP BY date_trunc('minute', created_at)`,
+      [JSON.stringify(requestIds)],
+    );
+    expect(
+      rows.reduce((total, row) => total + row.count, 0),
+    ).toBeGreaterThanOrEqual(20);
+    expect(rows.every(({ count }) => count <= 20)).toBe(true);
   });
 });

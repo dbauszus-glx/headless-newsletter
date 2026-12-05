@@ -4,7 +4,7 @@ headless-newsletter is an open-source, agent-first newsletter distribution servi
 
 ## Project status
 
-The initial API runs locally and follows Vercel's zero-configuration Hono convention. It includes service information, liveness, database readiness and OpenAPI endpoints. Versioned PostgreSQL migrations and an internal JSONB subscriber repository are available. See the [roadmap](ROADMAP.md) for authenticated subscriber management, consent flows, SES, campaigns and MCP.
+The initial API runs locally and follows Vercel's zero-configuration Hono convention. It includes service information, liveness, database readiness and OpenAPI endpoints. Versioned PostgreSQL migrations, an internal JSONB subscriber repository and scoped credential administration are available. See the [roadmap](ROADMAP.md) for authenticated subscriber management, consent flows, SES, campaigns and MCP.
 
 The MVP covers consent, subscriber and campaign management, distribution, delivery events, agent tooling and Mailchimp migration. Editorial tools, a graphical admin dashboard, marketing automation, advertising, behavioural profiling, multi-tenancy, paid subscriptions, Kubernetes and Docker-based production deployment are outside scope.
 
@@ -36,7 +36,7 @@ The health route checks application liveness and accepts no query parameters. Re
 
 ## Database setup and migrations
 
-Open the existing `headless-newsletter` Neon project and select its development branch. Use PostgreSQL 14 or later. In **Connect**, copy the pooled and direct TLS URLs for that branch separately.
+Open the existing `headless-newsletter` Neon project and select its development branch. Use PostgreSQL 14 or later. In **Connect**, copy the pooled and direct TLS URLs for that branch separately. Set `sslmode=verify-full` on Neon connection strings, keeping any other parameters required by your client.
 
 | Variable              | Purpose                                                                                                                                                               |
 | --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -58,6 +58,48 @@ npm run db:status
 The default application driver is `neon` (HTTP). Set `DATABASE_DRIVER=postgres` to use ordinary PostgreSQL over TCP. The migration commands always use PostgreSQL over TCP with `DATABASE_URL_DIRECT`. Process environment settings take precedence over the local files. See [database privileges and recovery](SECURITY.md#database-privileges-and-recovery).
 
 Migrations run only on explicit invocation. Applied migration files are immutable. Add a new version for schema changes. Readiness checks connectivity with `SELECT 1` and does not check schema version, so a deployment check should include migration status.
+
+## Bootstrap and test API credentials
+
+Run this in a trusted local terminal with `DATABASE_URL_DIRECT` pointing at the migrated development database. The CLI uses direct database access, so reserve that URL for operators and keep it outside the application runtime.
+
+```sh
+npm ci
+npm run db:migrate
+EXPIRES_AT=$(node -p 'new Date(Date.now() + 7 * 86400000).toISOString()')
+npm --silent run credentials -- create --name "Development credential administrator" \
+  --scopes credentials:manage,subscribers:stats --expires-at "$EXPIRES_AT"
+```
+
+The command prints the token in its creation response. Move it directly to a secret manager. Use a private terminal and keep output out of transcripts, terminal recordings, repositories and CI logs. There is no bootstrap HTTP route. This example grants management and statistics scopes only, so the credential cannot delegate other scopes. Keep the existing `.env.local` and `.env.test.local` separate.
+
+Start the API with the pooled application URL in `.env.local` in another terminal:
+
+```sh
+npm run dev
+```
+
+In Bash, enter the token without echoing it, then pass the header through standard input so it stays out of curl's argument list:
+
+```bash
+read -rsp 'API token: ' HNL_TOKEN
+printf '\n'
+printf 'Authorization: Bearer %s\n' "$HNL_TOKEN" | \
+  curl -fsS --header @- http://127.0.0.1:3000/api/v1/credentials
+unset HNL_TOKEN
+```
+
+The credential API supports `GET /api/v1/credentials`, `POST /api/v1/credentials` with JSON `name`, `scopes` and `expiresAt`, and `DELETE /api/v1/credentials/{id}`. All require `credentials:manage`. Creation returns a token once, with `Cache-Control: no-store`. A delegated credential cannot outlive its issuer or receive scopes the issuer lacks.
+
+Use the trusted local CLI for recovery and rotation. Replace `<credential-id>` with an ID from the list. Rotation atomically revokes the old token and issues a new one with the same scopes and name, so clients must switch promptly. For a staged cutover, create a second credential, update consumers, then explicitly revoke the old one.
+
+```sh
+npm --silent run credentials -- list
+npm --silent run credentials -- rotate --id '<credential-id>' --expires-at "$EXPIRES_AT"
+npm --silent run credentials -- revoke --id '<credential-id>'
+```
+
+See the [credential policy](SECURITY.md#credential-policy) for suggested scopes by client.
 
 ## Checks and build
 
