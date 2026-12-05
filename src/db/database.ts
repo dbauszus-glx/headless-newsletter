@@ -98,21 +98,23 @@ export function createPostgresDatabase(config: PoolConfig) {
   };
 }
 
-export function createDatabaseProbe(
+export function createRuntimeDatabase(
   url?: string,
   driver: 'neon' | 'postgres' = 'neon',
 ) {
   if (!url) return undefined;
-  if (driver === 'neon') return createNeonDatabase(url).checkConnection;
+  if (driver === 'neon') return createNeonDatabase(url);
 
   const db = createPostgresDatabase({
     connectionString: url,
-    max: 1,
     query_timeout: 3000,
     statement_timeout: 3000,
     allowExitOnIdle: true,
   });
-  return async () => {
-    await db.query('SELECT 1');
+  return {
+    ...db,
+    async checkConnection() {
+      await db.query('SELECT 1');
+    },
   };
 }

@@ -18,3 +18,19 @@ Use distinct roles for migrations and runtime. The migration role owns the schem
 Keep connection URLs private and separate by environment. Set the pooled `DATABASE_URL` in the server runtime, the direct `DATABASE_URL_DIRECT` only where migrations run and `TEST_DATABASE_URL` only in an isolated test environment. Use TLS for Neon and other remote databases. Readiness exposes only an availability result. Raw driver errors and SQL parameters may include credentials or personal data and must stay out of logs. Future credential and confirmation flows must hash high-entropy tokens before writing to their tables.
 
 Check the provider's backup or point-in-time recovery window before migrations and verify restores in an isolated environment. With self-managed PostgreSQL, schedule encrypted backups and test restores. Restrict recovery access and protect backups like the live database. A production restore can reintroduce stale consent, leases or credential state. Keep sends disabled until those records are reconciled. Use a corrective migration for schema changes or restore from a known point using an approved recovery plan.
+
+## Credential policy
+
+The server treats every agent, REST client, CLI wrapper, future MCP client and automation workflow as untrusted. Scope checks run in the API and permission checks for delegation also run in PostgreSQL. Agent instructions describe the policy but do not enforce it. Use HTTPS away from local development and keep tokens in a secret manager.
+
+- Read-only agents can use `subscribers:stats` or `campaigns:read`. Grant `subscribers:read` separately when individual records are needed.
+- Subscriber management agents can use `subscribers:manage`. Import and export require their own scopes. Consent and suppression rules remain independent of metadata management.
+- Editorial agents can use `campaigns:create` and, when required, `campaigns:read` or `campaigns:test`.
+- GitHub Actions distribution should use its own `campaigns:send` credential. It must not carry `campaigns:approve`.
+- Give `credentials:manage` and `audit:read` only to operators who need those capabilities. Reserve `campaigns:approve` for an independent human approval path when that feature is implemented.
+
+Credential authentication updates the last-used timestamp. Revocation blocks subsequent authentications. Requests that already authenticated can finish. Credential creation also rechecks issuer activity, explicit scopes and expiry in the database. Revocation through the API requires the target scopes to be a subset of the caller's. The direct CLI is a trusted operator tool backed by database access.
+
+Authentication failures share a PostgreSQL limit of 20 audit events per database minute. This caps audit growth across instances and does not throttle requests. Apply ingress limits before exposing administrative routes broadly. Audit rows include action, outcome, request ID and relevant credential IDs, with the timestamp supplied by PostgreSQL. They omit tokens, token hashes, headers and bodies.
+
+Grant the runtime role only the credential reads, inserts and updates it needs, insert access on audit events, and select/insert/update on the audit budget table. Keep audit rows append-only. Use `sslmode=verify-full` on Neon URLs for TLS certificate and hostname verification over TCP. The serverless Neon driver uses HTTPS.

@@ -1,11 +1,13 @@
 import { Hono } from 'hono';
 import { requestId } from 'hono/request-id';
-import type { RequestIdVariables } from 'hono/request-id';
 import { secureHeaders } from 'hono/secure-headers';
 import { validator } from 'hono/validator';
 import { z } from 'zod';
 import type { readConfig } from './config.js';
-import { createDatabaseProbe } from './db/database.js';
+import { createCredentialRepository } from './auth/credentials.js';
+import type { AuthEnv } from './auth/middleware.js';
+import { registerCredentialRoutes } from './auth/routes.js';
+import { createRuntimeDatabase } from './db/database.js';
 import {
   healthPath,
   openApi,
@@ -18,9 +20,13 @@ const healthQuerySchema = z.strictObject({});
 
 export function createApp(
   config: ReturnType<typeof readConfig>,
-  probe = createDatabaseProbe(config.DATABASE_URL, config.DATABASE_DRIVER),
+  probe?: () => Promise<void>,
+  credentials?: ReturnType<typeof createCredentialRepository>,
 ) {
-  const app = new Hono<{ Variables: RequestIdVariables }>();
+  const db = createRuntimeDatabase(config.DATABASE_URL, config.DATABASE_DRIVER);
+  probe ??= db?.checkConnection;
+  credentials ??= db && createCredentialRepository(db);
+  const app = new Hono<AuthEnv>();
 
   app.use(requestId({ headerName: '' }));
   app.use(
@@ -90,6 +96,8 @@ export function createApp(
     );
   });
   app.get(openApiPath, (c) => c.json(openApi));
+
+  registerCredentialRoutes(app, credentials);
 
   app.notFound((c) =>
     c.json(

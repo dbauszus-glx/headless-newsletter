@@ -13,7 +13,7 @@ The SQL files in [migrations](migrations/) target PostgreSQL 14+. Subscriber doc
 - Every collection has a UUID `id` for stable references and a `created_at` timestamp for provenance. Mutable subscribers, campaigns and deliveries have `updated_at` for lifecycle history. Other properties live in an object-valued `data` document except for the fields below.
 - Campaigns have a unique `idempotency_key` for duplicate creation protection and `state` for distribution transitions. Deliveries have `campaign_id` and `subscriber_id` foreign keys and a unique pair for duplicate-send protection, plus `state`, `lease_owner` and `lease_expires_at` for conditional claims and recovery. Indexes cover campaign/state/ID traversal and subscriber foreign key lookup.
 - Subscription events and confirmation tokens have indexed `subscriber_id` foreign keys for ownership. Subscription and audit logs reject updates, deletes and truncation through triggers.
-- Credentials and tokens have unique 32-byte `token_hash` values for lookup by digest and `expires_at` for expiry. Credentials have `scopes` and `revoked_at` for authorisation. Tokens have `purpose` and `consumed_at` to support an atomic conditional update. Future confirmation should update only the matching hash and purpose where `consumed_at IS NULL` and expiry is in the future, returning the subscriber ID and recording consent and events in the same transaction.
+- Credentials and tokens have unique 32-byte `token_hash` values for lookup by digest and `expires_at` for expiry. Credentials have `scopes` and `revoked_at` for authorisation, and `last_used_at` for usage tracking. Credential names are stored in JSONB. Tokens have `purpose` and `consumed_at` to support an atomic conditional update. Future confirmation should update only the matching hash and purpose where `consumed_at IS NULL` and expiry is in the future, returning the subscriber ID and recording consent and events in the same transaction.
 - The migration history uses the SQL file `name` as its primary key, `checksum` to detect edits and `applied_at` for deployment audit.
 
 ### Execution and concurrency
@@ -23,6 +23,12 @@ The default serverless adapter uses the pooled Neon `DATABASE_URL` over HTTP and
 For future batch claims, prefer an atomic `UPDATE … RETURNING` with a `FOR UPDATE SKIP LOCKED` CTE. If an interactive transaction becomes necessary on Neon, evaluate a per-invocation WebSocket Client or Pool, with explicit release and concurrency limits. Measure connection overhead and failure handling in Vercel before choosing it. Never hold a database transaction open across SES calls.
 
 The subscriber repository uses UUID keyset pagination with a 100-row maximum. Cursors traverse the live dataset and are not an immutable campaign audience snapshot. Metadata patches merge top-level keys under `data.metadata` in one statement. Concurrent disjoint keys are preserved and conflicting writes to the same key use last-writer semantics, with nested values replaced as a whole. Candidate recipient pages return only IDs and email addresses for subscribed records with a recorded confirmation timestamp. The repository validates timestamps on write. Dispatch will still need to recheck consent and suppression. No subscriber operations are available over the API.
+
+## Authentication and audit
+
+Bearer tokens carry 256 random bits. The API hashes them with SHA-256 and uses indexed digest lookup while enforcing expiry and revocation, then passes only the credential ID and explicit scopes to route handlers. Credential metadata responses omit hashes and arbitrary stored JSONB. Hono mounts the credential routes behind authentication and `credentials:manage`; future REST and MCP operations should reuse these server-side checks.
+
+Credential storage mutations and their audit inserts use single data-modifying CTE statements on both database transports. The API creation statement checks that the issuing credential holds every delegated scope and expires no earlier than the new credential. The trusted bootstrap CLI uses the direct database connection. Its rotation atomically replaces one active credential; concurrent attempts can rotate it only once. A singleton database row holds the current failure audit window and count, so all runtime instances share the same event budget.
 
 ## Distribution and recovery
 
