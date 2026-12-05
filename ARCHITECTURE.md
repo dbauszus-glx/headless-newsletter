@@ -1,0 +1,34 @@
+# Architecture
+
+## Service boundaries
+
+A Hono application runs on the Vercel Node.js runtime. REST is the main integration boundary. The CLI uses REST, GitHub Actions invokes scoped campaign endpoints, and MCP tools call the same application services with the caller's scopes. Actions uses API credentials and a protected production environment. PostgreSQL and SES credentials stay server-side. External editorial workflows supply approved HTML and plain text with a Git source revision. Store both bodies immutably with a content digest and reject an idempotency key reused with different input.
+
+## Storage and transactions
+
+Use versioned SQL migrations and parameterised queries. Store subscribers as JSONB documents with an ID and timestamps in the relational envelope. Validate known fields and bound metadata size. Define a canonical email policy before importing data. Check required field types and states in PostgreSQL, with an expression index enforcing uniqueness on the canonical email.
+
+Use separate tables for campaigns, deliveries, subscription events, credentials, confirmation tokens and append-only audit events. Use foreign keys and unique constraints for campaign relationships, campaign idempotency keys and the campaign-recipient delivery pair. Keep provider event deduplication durable. Link consent and suppression transitions to their events in the same transaction.
+
+Neon's HTTP driver supports single queries and non-interactive transactions. Use a single atomic SQL statement or HTTP transaction for fixed operations. Evaluate the driver's WebSocket Pool or Client for interactive transactions, including connection cleanup and limits on Vercel. Claim work in a short transaction using row locks and `SKIP LOCKED`. Never hold a database transaction open across SES calls.
+
+## Distribution and recovery
+
+1. Build the candidate audience in PostgreSQL. Bind an authorised human's approval to the immutable campaign content, sender and audience snapshot. Changing any of these requires fresh approval.
+2. Claim a bounded set of pending deliveries with an expiring lease and worker ownership. Use a deadline with enough time to persist results before Vercel terminates the invocation. Return aggregate progress to Actions, which can start another invocation or resume after failure.
+3. Recheck consent and suppression immediately before recording that an attempt is starting, then call SES. Prevent stale workers from starting attempts through conditional state updates. An unsubscribe blocks future attempts once committed. A send already in flight may still complete.
+4. Persist acceptance and SES's message ID when available. Use opaque delivery and attempt identifiers for correlation with SES configuration-set events. Distinguish accepted by SES from delivered to the recipient.
+5. Reclaim expired leases only for work that has never entered the sending state. An interrupted send, uncertain response, or lost database update after acceptance leaves an ambiguous attempt. Hold it for reconciliation via verified provider events or explicit operator disposition. Retry only when the provider definitively rejected the attempt and the rejection is retryable. Initialise the SES sending client with automatic retries disabled for send operations, and verify that behaviour with the selected SDK release.
+
+SES v2's `SendEmail` request has no client idempotency key. Unique delivery rows prevent duplicate scheduling, while a durable attempt state prevents automatic resend across the database/provider boundary. This design trades some delivery completeness for fewer duplicates. Start with one recipient per request for isolation and clear outcomes. Evaluate `SendBulkEmail` only after per-entry handling and recovery are proven.
+
+## Dependency review and validation
+
+| Area | Assumption to validate before implementation or rollout |
+| --- | --- |
+| Runtime | Use a pinned Node.js LTS supported by Vercel and the chosen Hono adapter. Check the deployment plan's duration, body size and concurrency limits, then measure cold starts and batch tail latency. Size batches against measured time and quota headroom. [Node.js releases](https://nodejs.org/en/about/previous-releases) · [Hono on Vercel](https://hono.dev/docs/getting-started/vercel) · [Vercel duration](https://vercel.com/docs/functions/configuring-functions/duration) |
+| PostgreSQL | Prove competing workers claim distinct rows and that expired leases, stale workers and partial failures preserve delivery state. Verify connectivity, transaction semantics and connection limits with the chosen Neon driver mode. [Neon driver](https://neon.com/docs/serverless/serverless-driver) · [PostgreSQL locking](https://www.postgresql.org/docs/current/sql-select.html) |
+| SES | Confirm region, production access, verified sender, DKIM, actual recipient-based per-second and rolling 24-hour quotas, and event correlation. Reserve quota headroom for confirmation and test mail. Coordinate pacing across invocations and back off on known throttles. Exercise timeout and crash cases with a fake transport. [SES quotas](https://docs.aws.amazon.com/ses/latest/dg/manage-sending-quotas.html) · [SendEmail](https://docs.aws.amazon.com/ses/latest/APIReference-V2/API_SendEmail.html) · [SendBulkEmail](https://docs.aws.amazon.com/ses/latest/APIReference-V2/API_SendBulkEmail.html) · [AWS SDK retries](https://docs.aws.amazon.com/sdkref/latest/guide/feature-retry-behavior.html) |
+| MCP | Start by evaluating a local stdio adapter that uses an existing scoped REST credential. For remote Streamable HTTP, decide on an OAuth issuer and supported clients. Validate protected-resource discovery, issuer and audience checks, scoped tokens, Origin checks and stateless operation on Vercel. Prohibit upstream token passthrough and arbitrary SQL tools. Pin a supported SDK major and test client interoperability. [SDK](https://github.com/modelcontextprotocol/typescript-sdk) · [MCP authorization](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization) |
+| Validation and tests | Pin Zod, Vitest and an OpenAPI version compatible with chosen tooling. Check generated schemas against real request validation, especially transforms, custom refinements and arbitrary metadata. Use a lockfile and test the pinned Node major in CI. [Zod JSON Schema](https://zod.dev/json-schema) · [OpenAPI 3.1](https://spec.openapis.org/oas/v3.1.1.html) · [Vitest](https://vitest.dev/guide/) · [npm ci](https://docs.npmjs.com/cli/commands/npm-ci) |
+| Production approval | Verify GitHub environment protection availability for the selected plan and repository visibility. Require app-level approval independently of Actions and verify that an automation credential cannot approve its own campaign. [GitHub environments](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments) |

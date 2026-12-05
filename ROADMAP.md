@@ -1,0 +1,20 @@
+# Roadmap
+
+Each milestone should be reviewable and verifiable before the next depends on it.
+
+| Milestone | Ready when |
+| --- | --- |
+| 1. Foundation and Vercel | Foundation docs reviewed. A later PR adds the npm/TypeScript/Hono scaffold, health endpoint, OpenAPI, CI and a non-sending deployment path. |
+| 2. Subscriber lifecycle | Neon migrations, JSONB subscriber CRUD, scoped API authentication, audit events, double opt-in and both unsubscribe flows pass integration tests. |
+| 3. Campaigns and SES | Content and audience are immutable at approval. Idempotent creation and allowlisted test sends are verified with a fake SES transport. |
+| 4. Distribution and events | Concurrent workers, batch deadlines, crashes, ambiguous sends and verified bounce/complaint replay pass tests. Operators can pause, inspect and resume from durable state. |
+| 5. Agent and automation tools | Scoped CLI and MCP operations use the same rules as REST. GitHub Actions orchestrates batches over the API and production sends require independent human approval. |
+| 6. Migration and rollout | The Mailchimp CSV utility supports dry runs, preserves consent evidence and suppressions, and quarantines uncertain records for review. Deployment and recovery instructions are tested with synthetic data before production onboarding. |
+
+## Decisions for maintainers
+
+- Choose the Vercel plan, region and effective runtime limits. Set a rollout time target and batch budget against measured latency.
+- Choose the SES region, sender domain, production quota targets and who can resolve ambiguous attempts.
+- Decide who can approve production campaigns, which GitHub environment protections to use and where to keep the approval record.
+- Confirm canonical email rules, acceptable Mailchimp consent evidence and retention periods, including the minimum suppression record to retain after deletion.
+- Confirm local stdio MCP for the first release and which remote clients and OAuth issuer, if any, the project should support.

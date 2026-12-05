@@ -1,0 +1,15 @@
+node_modules/
+dist/
+coverage/
+.vercel/
+*.tsbuildinfo
+*.log
+
+.env
+.env.*
+!.env.example
+
+# Keep local subscriber exports and migration inputs out of Git.
+/imports/
+/exports/
+*.csv
