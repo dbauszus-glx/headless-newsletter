@@ -5,13 +5,14 @@ import { ConfigurationError, readConfig } from '../config.js';
 import { createPostgresDatabase } from '../db/database.js';
 import {
   credentialInputSchema,
+  credentialPageQuery,
   createCredentialRepository,
   expirationSchema,
 } from './credentials.js';
 
 const usage = `Usage:
   npm run credentials -- create --name NAME --scopes SCOPE[,SCOPE...] --expires-at ISO_TIMESTAMP
-  npm run credentials -- list
+  npm run credentials -- list [--after UUID] [--limit N] [--status active|revoked|expired]
   npm run credentials -- revoke --id UUID
   npm run credentials -- rotate --id UUID --expires-at ISO_TIMESTAMP`;
 
@@ -20,7 +21,7 @@ const commands = z.discriminatedUnion('command', [
     command: z.literal('create'),
     ...credentialInputSchema.shape,
   }),
-  z.strictObject({ command: z.literal('list') }),
+  z.strictObject({ command: z.literal('list'), ...credentialPageQuery.shape }),
   z.strictObject({ command: z.literal('revoke'), id: z.uuid() }),
   z.strictObject({
     command: z.literal('rotate'),
@@ -38,6 +39,9 @@ function parseCommand() {
         scopes: { type: 'string', multiple: true },
         'expires-at': { type: 'string', multiple: true },
         id: { type: 'string', multiple: true },
+        after: { type: 'string', multiple: true },
+        limit: { type: 'string', multiple: true },
+        status: { type: 'string', multiple: true },
       },
     });
     if (
@@ -45,7 +49,15 @@ function parseCommand() {
       Object.values(values).some((value) => value.length !== 1)
     )
       return null;
-    const { name, scopes, 'expires-at': expiresAt, id } = values;
+    const {
+      name,
+      scopes,
+      'expires-at': expiresAt,
+      id,
+      after,
+      limit,
+      status,
+    } = values;
     const command = commands.safeParse({
       command: positionals[0],
       ...(name && { name: name[0] }),
@@ -54,6 +66,9 @@ function parseCommand() {
       }),
       ...(expiresAt && { expiresAt: expiresAt[0] }),
       ...(id && { id: id[0] }),
+      ...(after && { after: after[0] }),
+      ...(limit && { limit: limit[0] }),
+      ...(status && { status: status[0] }),
     });
     return command.success ? command.data : null;
   } catch {
@@ -89,9 +104,16 @@ async function main() {
         console.info(JSON.stringify(created));
         break;
       }
-      case 'list':
-        console.info(JSON.stringify(await credentials.list(context)));
+      case 'list': {
+        const page = await credentials.list(context, args);
+        if (!page) {
+          console.error('Invalid credential cursor.');
+          process.exitCode = 1;
+        } else {
+          console.info(JSON.stringify(page));
+        }
         break;
+      }
       case 'revoke':
         if (!(await credentials.revoke(args.id, context))) {
           await credentials.audit(

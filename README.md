@@ -94,10 +94,12 @@ The credential API supports `GET /api/v1/credentials`, `POST /api/v1/credentials
 Use the trusted local CLI for recovery and rotation. Replace `<credential-id>` with an ID from the list. Rotation atomically revokes the old token and issues a new one with the same scopes and name, so clients must switch promptly. For a staged cutover, create a second credential, update consumers, then explicitly revoke the old one.
 
 ```sh
-npm --silent run credentials -- list
+npm --silent run credentials -- list --limit 50
 npm --silent run credentials -- rotate --id '<credential-id>' --expires-at "$EXPIRES_AT"
 npm --silent run credentials -- revoke --id '<credential-id>'
 ```
+
+Credential listings return `{ items, nextCursor }` and default to active credentials only. Use `status=revoked` or `status=expired` for other records. Expired includes records that were never revoked. Both HTTP (`?limit=50&after=<id>&status=active`) and CLI (`list --limit 50 --after <id> --status active`) accept a maximum of 100 items per page. Keep the same status filter while using `nextCursor` as the next `after`. A null cursor is the end of the list. Unknown or malformed cursors are invalid. Results are ordered newest first, with ascending IDs for equal timestamps. Pagination reflects live data, so issuance, expiration and revocation between requests can change the results.
 
 See the [credential policy](SECURITY.md#credential-policy) for suggested scopes by client.
 
@@ -149,6 +151,21 @@ Use a bearer credential with the exact scope listed below. Requests and response
 | `POST /:id/unsubscribe`                                            | `subscribers:manage` |
 
 Metadata patches merge top-level keys within `data.metadata`. Each submitted metadata object is limited to 8 KiB, six nested levels, and 512 values. Existing-row signup requests cannot overwrite metadata. The database limits subscriber documents to approximately 64 KiB and reserves space for withdrawal and confirmation recovery, including for previously full documents. Apply migration 0006 before deploying this version. Use `nextCursor` as the next request's `after` value. Subscriber and event listings cap `limit` at 100.
+
+## Database maintenance
+
+Run from a trusted operator shell with `DATABASE_URL_DIRECT` set for the intended database. Apply migrations before using the commands.
+
+```sh
+npm --silent run db:maintenance -- expired-tokens --limit 500 --grace-days 7
+npm --silent run db:maintenance -- pending-report --limit 500 --retention-days 90
+```
+
+Each invocation processes one batch of at most 1,000 rows (default 500). Expired-token cleanup deletes only tokens past the grace period, skips rows locked by concurrent work, and prints one JSON count. An aggregate audit event commits with each batch. Repeat as needed. An empty batch can also mean eligible rows are currently locked.
+
+The pending report counts up to its limit and makes no changes. Its 90-day default is a reporting threshold measured since the latest signup or confirmation expiry, with a check for any live confirmation token. A count equal to the limit means there may be more candidates. Subscriber erasure and retention policy decisions remain in [#16](https://github.com/dbauszus-glx/headless-newsletter/issues/16).
+
+For a future scheduled workflow, inject a dedicated direct connection through a protected GitHub environment, use `npm ci`, and run one bounded batch per invocation. Grant schema usage, token read/delete, `UPDATE (id)` on tokens for row locking, and audit insert for cleanup. The report requires token and subscriber read access. A scheduler is not installed. See [retention guidance](SECURITY.md#subscription-capabilities-and-retention).
 
 ## Checks and build
 

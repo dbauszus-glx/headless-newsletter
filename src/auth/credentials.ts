@@ -19,6 +19,18 @@ export const credentialInputSchema = z.strictObject({
   expiresAt: expirationSchema,
 });
 
+export const credentialStatusSchema = z.enum(['active', 'revoked', 'expired']);
+export const credentialPageQuery = z.strictObject({
+  after: z.uuid().optional(),
+  limit: z
+    .string()
+    .regex(/^\d+$/)
+    .transform(Number)
+    .pipe(z.int().min(1).max(100))
+    .optional(),
+  status: credentialStatusSchema.optional(),
+});
+
 export type Principal = { credentialId: string; scopes: readonly Scope[] };
 type CredentialRow = {
   id: string;
@@ -90,12 +102,40 @@ export function createCredentialRepository(db: SqlExecutor) {
         : null;
     },
 
-    async list(context: AuditContext) {
-      const credentials = await db.query<CredentialRow>(
-        `SELECT ${projection} FROM credentials ORDER BY created_at DESC, id`,
+    async list(
+      context: AuditContext,
+      input: z.output<typeof credentialPageQuery> = {},
+    ) {
+      const { after, limit = 50, status = 'active' } = input;
+      if (after) {
+        const [cursor] = await db.query(
+          'SELECT 1 FROM credentials WHERE id = $1',
+          [after],
+        );
+        if (!cursor) {
+          await audit(context, 'credentials.list', 'denied');
+          return null;
+        }
+      }
+      const rows = await db.query<CredentialRow>(
+        `WITH cursor AS (SELECT created_at FROM credentials WHERE id = $1::uuid)
+         SELECT ${projection} FROM credentials
+         WHERE ($1::uuid IS NULL OR created_at < (SELECT created_at FROM cursor)
+           OR (created_at = (SELECT created_at FROM cursor) AND id > $1::uuid))
+         AND CASE $2::text
+           WHEN 'revoked' THEN revoked_at IS NOT NULL
+           WHEN 'expired' THEN revoked_at IS NULL AND expires_at <= statement_timestamp()
+           ELSE revoked_at IS NULL AND expires_at > statement_timestamp()
+         END
+         ORDER BY created_at DESC, id LIMIT $3`,
+        [after ?? null, status, limit + 1],
       );
       await audit(context, 'credentials.list', 'allowed');
-      return credentials;
+      const items = rows.slice(0, limit);
+      return {
+        items,
+        nextCursor: rows.length > limit ? (items.at(-1)?.id ?? null) : null,
+      };
     },
 
     async create(

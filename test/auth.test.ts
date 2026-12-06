@@ -13,7 +13,9 @@ function setup() {
       .fn<CredentialRepository['auditAuthenticationFailure']>()
       .mockResolvedValue(undefined),
     audit: vi.fn<CredentialRepository['audit']>().mockResolvedValue(undefined),
-    list: vi.fn<CredentialRepository['list']>().mockResolvedValue([]),
+    list: vi
+      .fn<CredentialRepository['list']>()
+      .mockResolvedValue({ items: [], nextCursor: null }),
     create: vi.fn<CredentialRepository['create']>(),
     revoke: vi.fn<CredentialRepository['revoke']>(),
     rotate: vi.fn<CredentialRepository['rotate']>(),
