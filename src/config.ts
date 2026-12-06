@@ -24,6 +24,7 @@ const environmentSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('production'),
   DATABASE_URL: optionalDatabaseUrl,
   DATABASE_URL_DIRECT: optionalDatabaseUrl,
+  DATABASE_URL_MAINTENANCE: optionalDatabaseUrl,
   DATABASE_DRIVER: z.enum(['neon', 'postgres']).optional(),
 });
 
@@ -43,7 +44,11 @@ export function readConfig(env: Record<string, string | undefined>): z.output<
   const result = environmentSchema.safeParse(env);
   if (!result.success) {
     const invalid = result.error.issues[0]?.path[0];
-    if (invalid === 'DATABASE_URL' || invalid === 'DATABASE_URL_DIRECT') {
+    if (
+      invalid === 'DATABASE_URL' ||
+      invalid === 'DATABASE_URL_DIRECT' ||
+      invalid === 'DATABASE_URL_MAINTENANCE'
+    ) {
       throw new ConfigurationError(
         `Invalid configuration: ${invalid} must be a PostgreSQL connection URL.`,
       );

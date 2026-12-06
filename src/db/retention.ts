@@ -4,6 +4,7 @@ export async function cleanExpiredTokens(
   db: SqlExecutor,
   graceDays: number,
   limit: number,
+  requestId: string,
 ) {
   const [result] = await db.query<{ deleted: number }>(
     `WITH batch AS (
@@ -16,11 +17,12 @@ export async function cleanExpiredTokens(
        SELECT count(*)::int AS deleted FROM deleted
      ), audit AS (
        INSERT INTO audit_events (data)
-       SELECT jsonb_build_object('action', 'maintenance.expiredTokens', 'deleted', deleted)
+       SELECT jsonb_build_object('action', 'maintenance.expiredTokens', 'outcome', 'allowed',
+         'credentialId', NULL, 'requestId', $3::uuid, 'resourceId', NULL, 'deleted', deleted)
        FROM totals
      )
      SELECT deleted FROM totals`,
-    [graceDays, limit],
+    [graceDays, limit, requestId],
   );
   if (!result) throw new Error('Token cleanup returned no counts.');
   return result;

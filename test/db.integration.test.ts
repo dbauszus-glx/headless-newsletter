@@ -39,9 +39,11 @@ const { DATABASE_URL: testUrl } = readConfig({
 if (
   !testUrl ||
   new URL(testUrl).pathname !== '/headless_newsletter_test' ||
-  [process.env.DATABASE_URL, process.env.DATABASE_URL_DIRECT].some(
-    (url) => databaseTarget(url) === databaseTarget(testUrl),
-  ) ||
+  [
+    process.env.DATABASE_URL,
+    process.env.DATABASE_URL_DIRECT,
+    process.env.DATABASE_URL_MAINTENANCE,
+  ].some((url) => databaseTarget(url) === databaseTarget(testUrl)) ||
   process.env.NODE_ENV === 'production'
 ) {
   throw new Error(
@@ -1603,13 +1605,17 @@ describe('subscriber lifecycle', () => {
     await x.requested(active);
     const live = x.links();
     const [first, confirmation] = await Promise.all([
-      cleanExpiredTokens(db, 7, 1),
+      cleanExpiredTokens(db, 7, 1, randomUUID()),
       x.form('/confirm', { token: live.confirm }),
     ]);
     expect(first.deleted).toBe(1);
     expect(confirmation.status).toBe(200);
-    expect(await cleanExpiredTokens(db, 7, 1)).toEqual({ deleted: 1 });
-    expect(await cleanExpiredTokens(db, 7, 1)).toEqual({ deleted: 0 });
+    expect(await cleanExpiredTokens(db, 7, 1, randomUUID())).toEqual({
+      deleted: 1,
+    });
+    expect(await cleanExpiredTokens(db, 7, 1, randomUUID())).toEqual({
+      deleted: 0,
+    });
     expect(
       await db.query(
         "SELECT id FROM tokens WHERE token_hash = decode($1, 'hex')",
@@ -1644,7 +1650,14 @@ describe('subscriber lifecycle', () => {
     ).toEqual(
       expect.arrayContaining(
         [0, 1].map((deleted) => ({
-          data: { action: 'maintenance.expiredTokens', deleted },
+          data: {
+            action: 'maintenance.expiredTokens',
+            outcome: 'allowed',
+            credentialId: null,
+            requestId: expect.stringMatching(/^[0-9a-f-]{36}$/),
+            resourceId: null,
+            deleted,
+          },
         })),
       ),
     );
@@ -1685,7 +1698,7 @@ describe('subscriber lifecycle', () => {
     try {
       let timeout: ReturnType<typeof setTimeout> | undefined;
       const cleanup = await Promise.race([
-        cleanExpiredTokens(db, 0, 1),
+        cleanExpiredTokens(db, 0, 1, randomUUID()),
         new Promise<never>((_, reject) => {
           timeout = setTimeout(
             () => reject(new Error('Token cleanup waited on a locked row.')),
@@ -1713,7 +1726,9 @@ describe('subscriber lifecycle', () => {
         [unlocked.digest],
       ),
     ).toHaveLength(0);
-    expect(await cleanExpiredTokens(db, 0, 1)).toEqual({ deleted: 1 });
+    expect(await cleanExpiredTokens(db, 0, 1, randomUUID())).toEqual({
+      deleted: 1,
+    });
     expect(
       await db.query(
         "SELECT id FROM tokens WHERE token_hash = decode($1, 'hex')",
@@ -1755,12 +1770,21 @@ it('pages credential metadata stably across equal creation times and status filt
   const headers = { Authorization: `Bearer ${manager.token}` };
   const tokens = [generateToken(), generateToken(), generateToken()];
   const ids = [randomUUID(), randomUUID(), randomUUID()].sort();
+  const expiredToken = generateToken();
+  const [expiredFixture] = await db.query<{ id: string }>(
+    `INSERT INTO credentials (token_hash, scopes, created_at, expires_at)
+    VALUES (decode($1, 'hex'), ARRAY['audit:read'], now() - interval '2 days', now() - interval '1 day')
+    RETURNING id`,
+    [expiredToken.digest],
+  );
+  if (!expiredFixture) throw new Error('Could not create expired fixture.');
+  tokens.push(expiredToken);
   await db.query(
     `INSERT INTO credentials (id, token_hash, scopes, expires_at, created_at)
     SELECT id, decode(digest, 'hex'), ARRAY['audit:read'], now() + interval '3 days',
       statement_timestamp() + interval '1 day'
     FROM (VALUES ($1::uuid, $4::text), ($2::uuid, $5::text), ($3::uuid, $6::text)) AS fixture(id, digest)`,
-    [...ids, ...tokens.map(({ digest }) => digest)],
+    [...ids, ...tokens.slice(0, 3).map(({ digest }) => digest)],
   );
   const page = async (query: string) => {
     const response = await app.request(path + query, { headers });
@@ -1781,25 +1805,36 @@ it('pages credential metadata stably across equal creation times and status filt
       nextCursor: string | null;
     };
   };
+  // Follow cursors so results do not depend on rows left by other tests.
+  const all = async (status = '') => {
+    const seen: { id: string }[] = [];
+    let cursor: string | null = null;
+    do {
+      const result = await page(
+        `?limit=100${status}${cursor ? `&after=${cursor}` : ''}`,
+      );
+      seen.push(...result.items);
+      cursor = result.nextCursor;
+    } while (cursor);
+    return seen;
+  };
   const first = await page('?limit=2');
   expect(first.items.map(({ id }) => id)).toEqual(ids.slice(0, 2));
   expect(first.nextCursor).toBe(ids[1]);
   const second = await page(`?after=${first.nextCursor}&limit=1`);
   expect(second.items.map(({ id }) => id)).toEqual(ids.slice(2));
-  const last = await page('?limit=100');
-  expect(last.nextCursor).toBeNull();
-  const lastId = last.items.at(-1)?.id;
+  const last = await all();
+  const lastId = last.at(-1)?.id;
   expect(lastId).toBeDefined();
   expect(await page(`?after=${lastId}&limit=1`)).toEqual({
     items: [],
     nextCursor: null,
   });
-  const expired = await page('?status=expired');
-  expect(expired.items.length).toBeGreaterThan(0);
-  expect(expired.items.map(({ id }) => id)).not.toContain(
-    manager.credential.id,
-  );
-  expect(last.items).toHaveLength(new Set(last.items.map(({ id }) => id)).size);
+  const expired = (await all('&status=expired')).map(({ id }) => id);
+  expect(expired).toContain(expiredFixture.id);
+  expect(expired).not.toContain(manager.credential.id);
+  expect(last.map(({ id }) => id)).not.toContain(expiredFixture.id);
+  expect(last).toHaveLength(new Set(last.map(({ id }) => id)).size);
   for (const query of [
     '?limit=101',
     '?after=invalid',
@@ -1813,11 +1848,9 @@ it('pages credential metadata stably across equal creation times and status filt
     'UPDATE credentials SET revoked_at = created_at WHERE id = $1',
     [target],
   );
-  expect((await page('?status=revoked')).items).toContainEqual(
+  expect(await all('&status=revoked')).toContainEqual(
     expect.objectContaining({ id: target }),
   );
-  expect((await page('?limit=100')).items.map(({ id }) => id)).not.toContain(
-    target,
-  );
+  expect((await all()).map(({ id }) => id)).not.toContain(target);
   expect((await app.request(path + '?limit=1')).status).toBe(401);
 });

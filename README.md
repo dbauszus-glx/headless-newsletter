@@ -38,11 +38,12 @@ The health route checks application liveness and accepts no query parameters. Re
 
 Open the existing `headless-newsletter` Neon project and select its development branch. Use PostgreSQL 14 or later. In **Connect**, copy the pooled and direct TLS URLs for that branch separately. Set `sslmode=verify-full` on Neon connection strings, keeping any other parameters required by your client.
 
-| Variable              | Purpose                                                                                                                                                               |
-| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `DATABASE_URL`        | Pooled application URL for the serverless runtime. Use the least-privileged runtime role.                                                                             |
-| `DATABASE_URL_DIRECT` | Direct, unpooled URL for the migration commands. Use the migration role that owns the target schema. Set it only in the release shell or ignored local configuration. |
-| `TEST_DATABASE_URL`   | Direct connection to a separate, disposable database for integration tests. Set it only in the test shell or ignored `.env.test.local`.                               |
+| Variable                   | Purpose                                                                                                                                                               |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `DATABASE_URL`             | Pooled application URL for the serverless runtime. Use the least-privileged runtime role.                                                                             |
+| `DATABASE_URL_DIRECT`      | Direct, unpooled URL for the migration commands. Use the migration role that owns the target schema. Set it only in the release shell or ignored local configuration. |
+| `DATABASE_URL_MAINTENANCE` | Direct URL for `db:maintenance` only. Use a dedicated least-privileged maintenance role.                                                                              |
+| `TEST_DATABASE_URL`        | Direct connection to a separate, disposable database for integration tests. Set it only in the test shell or ignored `.env.test.local`.                               |
 
 After merging, run the following from the repository root. Use the existing `.env.local` if you already have one. Set `DATABASE_URL` and `DATABASE_URL_DIRECT` there before running the database commands.
 
@@ -154,14 +155,14 @@ Metadata patches merge top-level keys within `data.metadata`. Each submitted met
 
 ## Database maintenance
 
-Run from a trusted operator shell with `DATABASE_URL_DIRECT` set for the intended database. Apply migrations before using the commands.
+Run from a trusted operator shell with `DATABASE_URL_MAINTENANCE` set for the intended database. It is a direct connection for a dedicated maintenance role with only the privileges listed below. The command never reads `DATABASE_URL_DIRECT`, so it does not run as the migration owner. Apply migrations before using the commands.
 
 ```sh
 npm --silent run db:maintenance -- expired-tokens --limit 500 --grace-days 7
 npm --silent run db:maintenance -- pending-report --limit 500 --retention-days 90
 ```
 
-Each invocation processes one batch of at most 1,000 rows (default 500). Expired-token cleanup deletes only tokens past the grace period, skips rows locked by concurrent work, and prints one JSON count. An aggregate audit event commits with each batch. Repeat as needed. An empty batch can also mean eligible rows are currently locked.
+Each invocation processes one batch of at most 1,000 rows (default 500). Expired-token cleanup deletes only tokens past the grace period, skips rows locked by concurrent work, and prints one JSON count. An aggregate audit event with the deleted count, outcome and a per-run request ID commits with each batch. Repeat as needed. An empty batch can also mean eligible rows are currently locked.
 
 The pending report counts up to its limit and makes no changes. Its 90-day default is a reporting threshold measured since the latest signup or confirmation expiry, with a check for any live confirmation token. A count equal to the limit means there may be more candidates. Subscriber erasure and retention policy decisions remain in [#16](https://github.com/dbauszus-glx/headless-newsletter/issues/16).
 
