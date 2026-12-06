@@ -1650,6 +1650,78 @@ describe('subscriber lifecycle', () => {
     );
   });
 
+  it('skips locked expired tokens and deletes them in a later batch', async () => {
+    const subscriber = await subscribers.create({
+      email: 'retention-locked@example.test',
+      status: 'complained',
+    });
+    const locked = generateToken();
+    const unlocked = generateToken();
+    await db.query(
+      `INSERT INTO tokens (subscriber_id, token_hash, purpose, created_at, expires_at)
+      SELECT $1, decode(digest, 'hex'), 'unsubscribe', now() - interval '20 days', now() - age
+      FROM (VALUES ($2::text, interval '15 days'), ($3::text, interval '10 days')) AS fixture(digest, age)`,
+      [subscriber.id, locked.digest, unlocked.digest],
+    );
+
+    let lockAcquired!: () => void;
+    let releaseLock!: () => void;
+    const acquired = new Promise<void>((resolve) => {
+      lockAcquired = resolve;
+    });
+    const hold = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    const holdingTransaction = db.transaction(async (connection) => {
+      await connection.query(
+        "SELECT id FROM tokens WHERE token_hash = decode($1, 'hex') FOR UPDATE",
+        [locked.digest],
+      );
+      lockAcquired();
+      await hold;
+    });
+    await acquired;
+
+    try {
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      const cleanup = await Promise.race([
+        cleanExpiredTokens(db, 0, 1),
+        new Promise<never>((_, reject) => {
+          timeout = setTimeout(
+            () => reject(new Error('Token cleanup waited on a locked row.')),
+            2000,
+          );
+        }),
+      ]).finally(() => {
+        if (timeout) clearTimeout(timeout);
+      });
+      expect(cleanup).toEqual({ deleted: 1 });
+    } finally {
+      releaseLock();
+      await holdingTransaction;
+    }
+
+    expect(
+      await db.query(
+        "SELECT id FROM tokens WHERE token_hash = decode($1, 'hex')",
+        [locked.digest],
+      ),
+    ).toHaveLength(1);
+    expect(
+      await db.query(
+        "SELECT id FROM tokens WHERE token_hash = decode($1, 'hex')",
+        [unlocked.digest],
+      ),
+    ).toHaveLength(0);
+    expect(await cleanExpiredTokens(db, 0, 1)).toEqual({ deleted: 1 });
+    expect(
+      await db.query(
+        "SELECT id FROM tokens WHERE token_hash = decode($1, 'hex')",
+        [locked.digest],
+      ),
+    ).toHaveLength(0);
+  });
+
   it('reports old pending candidates without mutating state or history', async () => {
     const subscriber = await subscribers.create({
       email: 'retention-report@example.test',
