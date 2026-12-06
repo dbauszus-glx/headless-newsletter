@@ -1,3 +1,4 @@
+import { setImmediate } from 'node:timers/promises';
 import type { Context, Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
@@ -97,6 +98,7 @@ export function registerPublicSubscriptionRoutes(
   lifecycle: Lifecycle | undefined,
   provider: EmailProvider | undefined,
   settings: SubscriptionSettings | undefined,
+  waitUntil?: (work: Promise<void>) => void,
 ) {
   const limited = bodyLimit({
     maxSize: settings?.SUBSCRIPTION_MAX_BODY_BYTES ?? 16384,
@@ -179,29 +181,26 @@ export function registerPublicSubscriptionRoutes(
     }
     const rejected = await budget(c, 'subscribe');
     if (rejected) return rejected;
-    try {
-      await lifecycle.requestSubscription(
-        input.data,
-        {
-          sender: settings.SUBSCRIPTION_SENDER,
-          organisation: settings.SUBSCRIPTION_ORGANISATION,
-          baseUrl: settings.SUBSCRIPTION_PUBLIC_BASE_URL,
-          confirmationHours: settings.SUBSCRIPTION_CONFIRMATION_HOURS ?? 24,
-          cooldownSeconds: settings.SUBSCRIPTION_COOLDOWN_SECONDS ?? 900,
-          consentVersion:
-            settings.SUBSCRIPTION_CONSENT_VERSION ?? defaultConsentVersion,
-        },
-        provider,
-      );
-    } catch {
-      // Never reveal provider failures, database details or token-bearing links.
-      console.error(
-        JSON.stringify({
-          event: 'subscription_request_failed',
-          requestId: c.var.requestId,
-        }),
-      );
-    }
+    const options = {
+      sender: settings.SUBSCRIPTION_SENDER,
+      organisation: settings.SUBSCRIPTION_ORGANISATION,
+      baseUrl: settings.SUBSCRIPTION_PUBLIC_BASE_URL,
+      confirmationHours: settings.SUBSCRIPTION_CONFIRMATION_HOURS ?? 24,
+      cooldownSeconds: settings.SUBSCRIPTION_COOLDOWN_SECONDS ?? 900,
+      consentVersion:
+        settings.SUBSCRIPTION_CONSENT_VERSION ?? defaultConsentVersion,
+    };
+    const requestId = c.var.requestId;
+    // Use the same path for every accepted request. Address-dependent database
+    // work and provider delivery both start off the response path.
+    const work = setImmediate()
+      .then(() => lifecycle.requestSubscription(input.data, options, provider))
+      .catch(() => {
+        console.error(
+          JSON.stringify({ event: 'subscription_request_failed', requestId }),
+        );
+      });
+    waitUntil?.(work);
     return result(c, acceptedMessage, 202);
   });
 

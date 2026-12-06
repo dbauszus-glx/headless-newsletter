@@ -1,6 +1,7 @@
 import { neon } from '@neondatabase/serverless';
 import { Pool } from 'pg';
 import type { PoolConfig, QueryResult } from 'pg';
+import { assertSchemaReady, migrationNamesQuery } from './schema.js';
 
 type Parameter = string | number | boolean | null;
 type Row = Record<string, unknown>;
@@ -33,10 +34,11 @@ export function createNeonDatabase(url: string) {
         statements.map(({ text, parameters }) => sql.query(text, parameters)),
       );
     },
-    async checkConnection() {
-      await sql.query('SELECT 1', [], {
+    async checkSchema() {
+      const rows = (await sql.query(migrationNamesQuery, [], {
         fetchOptions: { signal: AbortSignal.timeout(3000) },
-      });
+      })) as { name: string }[];
+      assertSchemaReady(rows);
     },
   };
 }
@@ -113,8 +115,8 @@ export function createRuntimeDatabase(
   });
   return {
     ...db,
-    async checkConnection() {
-      await db.query('SELECT 1');
+    async checkSchema() {
+      assertSchemaReady(await db.query<{ name: string }>(migrationNamesQuery));
     },
   };
 }

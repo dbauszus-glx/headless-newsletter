@@ -13,7 +13,7 @@ Report vulnerabilities privately using [GitHub private vulnerability reporting](
 
 ## Database privileges and recovery
 
-Use distinct roles for migrations and runtime. The migration role owns the schema objects. Give the runtime role only schema usage and the table privileges it currently needs. Readiness needs only to connect and execute `SELECT 1`. As features are added, grant event table insertion and any required reads explicitly, and withhold update, delete and truncate. Restrict schema creation and use a trusted search path. The append-only triggers protect normal writes and do not constrain the schema owner.
+Use distinct roles for migrations and runtime. The migration role owns the schema objects. Give the runtime role only schema usage and the table privileges it currently needs. For readiness, grant the runtime role `SELECT ON TABLE schema_migrations` in the application schema. Keep all writes on that table restricted to the migration role. As features are added, grant event table insertion and any required reads explicitly, and withhold update, delete and truncate. Restrict schema creation and use a trusted search path. The append-only triggers protect normal writes and do not constrain the schema owner.
 
 Keep connection URLs private and separate by environment. Set the pooled `DATABASE_URL` in the server runtime, the direct `DATABASE_URL_DIRECT` only where migrations run, `DATABASE_URL_MAINTENANCE` only where the maintenance command runs and `TEST_DATABASE_URL` only in an isolated test environment. Use TLS for Neon and other remote databases. Readiness exposes only an availability result. Raw driver errors and SQL parameters may include credentials or personal data and must stay out of logs. Future credential and confirmation flows must hash high-entropy tokens before writing to their tables.
 
@@ -58,3 +58,5 @@ A hosting operator must complete and record these checks for [issue #10](https:/
 4. Verify ingress protection separately so per-client abuse controls do not reintroduce a shared lockout for valid unsubscribe requests. Record results, the tested deployment and remaining risks without storing test URLs, token values or subscriber data in the issue.
 
 The project’s Vercel settings, retention and downstream telemetry have not been verified in this PR. No hosting changes were made.
+
+Signup performs only validation and shared abuse-budget checks before returning an accepted response. Address lookup, reservation and provider latency stay off the response path. Background failures log only an event name and request ID. A worker interrupted after reservation leaves the attempt held in PostgreSQL.

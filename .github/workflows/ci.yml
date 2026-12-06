@@ -25,3 +25,33 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+
+  postgres-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:14
+        env:
+          POSTGRES_DB: headless_newsletter_test
+          POSTGRES_USER: newsletter_ci
+          POSTGRES_PASSWORD: disposable-ci
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U newsletter_ci -d headless_newsletter_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npm run test:integration
+        env:
+          TEST_DATABASE_URL: postgresql://newsletter_ci:disposable-ci@127.0.0.1:${{ job.services.postgres.ports[5432] }}/headless_newsletter_test
