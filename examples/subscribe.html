@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Subscribe to the newsletter</title>
+  </head>
+  <body>
+    <main>
+      <h1>Subscribe to the newsletter</h1>
+      <!-- Replace api.example.test with your newsletter API origin. -->
+      <form method="post" action="https://api.example.test/api/v1/subscribe">
+        <p>
+          <label for="email">Email address</label>
+          <input
+            id="email"
+            name="email"
+            type="email"
+            autocomplete="email"
+            required
+          />
+        </p>
+        <p>
+          <label>
+            <input type="checkbox" name="consent" value="true" required />
+            I want to receive the newsletter by email.
+          </label>
+        </p>
+        <input type="hidden" name="source" value="website" />
+        <button type="submit">Request subscription</button>
+      </form>
+      <p>
+        The service displays the result after submission. Check your inbox for a
+        confirmation link after an accepted request. If the service shows an
+        error, return to this page and try again.
+      </p>
+    </main>
+  </body>
+</html>

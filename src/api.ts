@@ -16,16 +16,37 @@ import {
   serviceInfo,
 } from './openapi.js';
 
+import type { SqlExecutor } from './db/database.js';
+import { createSubscriberRepository } from './db/subscribers.js';
+import { registerSubscriberAdminRoutes } from './subscriptions/admin.js';
+import { createMemoryEmailProvider } from './subscriptions/email.js';
+import type { EmailProvider } from './subscriptions/email.js';
+import { createLifecycle } from './subscriptions/lifecycle.js';
+import { registerPublicSubscriptionRoutes } from './subscriptions/public.js';
+
 const healthQuerySchema = z.strictObject({});
 
 export function createApp(
   config: ReturnType<typeof readConfig>,
   probe?: () => Promise<void>,
   credentials?: ReturnType<typeof createCredentialRepository>,
+  subscriptionDependencies?: { db?: SqlExecutor; provider?: EmailProvider },
 ) {
   const db = createRuntimeDatabase(config.DATABASE_URL, config.DATABASE_DRIVER);
   probe ??= db?.checkConnection;
   credentials ??= db && createCredentialRepository(db);
+  const subscriptionDb = subscriptionDependencies?.db ?? db;
+  const lifecycle = subscriptionDb && createLifecycle(subscriptionDb);
+  const subscribers =
+    subscriptionDb && createSubscriberRepository(subscriptionDb);
+  const subscriptionSettings = config.subscriptions;
+  const provider =
+    config.NODE_ENV === 'production'
+      ? undefined
+      : (subscriptionDependencies?.provider ??
+        (subscriptionSettings?.SUBSCRIPTION_EMAIL_PROVIDER === 'mock'
+          ? createMemoryEmailProvider()
+          : undefined));
   const app = new Hono<AuthEnv>();
 
   app.use(requestId({ headerName: '' }));
@@ -34,6 +55,7 @@ export function createApp(
       contentSecurityPolicy: {
         defaultSrc: ["'none'"],
         frameAncestors: ["'none'"],
+        formAction: ["'self'"],
       },
       referrerPolicy: 'no-referrer',
       strictTransportSecurity:
@@ -98,6 +120,19 @@ export function createApp(
   app.get(openApiPath, (c) => c.json(openApi));
 
   registerCredentialRoutes(app, credentials);
+  registerPublicSubscriptionRoutes(
+    app,
+    lifecycle,
+    provider,
+    subscriptionSettings,
+  );
+  registerSubscriberAdminRoutes(
+    app,
+    credentials,
+    subscribers,
+    lifecycle,
+    subscriptionSettings?.SUBSCRIPTION_MAX_BODY_BYTES ?? 16384,
+  );
 
   app.notFound((c) =>
     c.json(

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { parseSubscriptionSettings } from './subscriptions/config.js';
 
 const postgresUrl = z.url({ protocol: /^postgres(?:ql)?$/ }).refine((value) => {
   const url = URL.parse(value);
@@ -34,7 +35,11 @@ const portSchema = z
 
 export class ConfigurationError extends Error {}
 
-export function readConfig(env: Record<string, string | undefined>) {
+export function readConfig(env: Record<string, string | undefined>): z.output<
+  typeof environmentSchema
+> & {
+  subscriptions?: import('./subscriptions/config.js').SubscriptionSettings;
+} {
   const result = environmentSchema.safeParse(env);
   if (!result.success) {
     const invalid = result.error.issues[0]?.path[0];
@@ -52,7 +57,14 @@ export function readConfig(env: Record<string, string | undefined>) {
       'Invalid configuration: NODE_ENV must be development, test or production.',
     );
   }
-  return result.data;
+  const subscription = parseSubscriptionSettings(
+    env,
+    result.data.NODE_ENV === 'production',
+  );
+  if (subscription.error) throw new ConfigurationError(subscription.error);
+  return subscription.settings
+    ? { ...result.data, subscriptions: subscription.settings }
+    : result.data;
 }
 
 export function readPort(value: string | undefined): number {

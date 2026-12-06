@@ -36,6 +36,15 @@ describe('public API', () => {
         '/': { get: { operationId: 'getServiceInfo' } },
         '/api/v1/health': { get: { operationId: 'getHealth' } },
         '/api/v1/ready': { get: { operationId: 'getReadiness' } },
+        '/api/v1/subscribe': { post: { operationId: 'requestSubscription' } },
+        '/api/v1/confirm': {
+          get: { operationId: 'showSubscriptionConfirmation' },
+          post: { operationId: 'confirmSubscription' },
+        },
+        '/api/v1/unsubscribe/one-click': {
+          post: { operationId: 'oneClickUnsubscribe' },
+        },
+        '/api/v1/subscribers': { get: { security: [{ bearerAuth: [] }] } },
         '/api/v1/openapi.json': { get: { operationId: 'getOpenApi' } },
       },
     });
@@ -55,20 +64,17 @@ describe('public API', () => {
     });
   });
 
-  it.each(['/missing', '/api/v1/subscribers'])(
-    'returns a structured 404 for %s',
-    async (path) => {
-      const response = await createTestApp().request(path);
-      expect(response.status).toBe(404);
-      expect(await response.json()).toEqual({
-        error: {
-          code: 'NOT_FOUND',
-          message: 'Route not found.',
-          requestId: response.headers.get('x-request-id'),
-        },
-      });
-    },
-  );
+  it.each(['/missing'])('returns a structured 404 for %s', async (path) => {
+    const response = await createTestApp().request(path);
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({
+      error: {
+        code: 'NOT_FOUND',
+        message: 'Route not found.',
+        requestId: response.headers.get('x-request-id'),
+      },
+    });
+  });
 
   it('returns a safe 500 and logs only allowlisted fields', async () => {
     const app = createApp({ NODE_ENV: 'production' });

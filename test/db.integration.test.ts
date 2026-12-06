@@ -12,6 +12,9 @@ import { createPostgresDatabase } from '../src/db/database.js';
 import { runMigrations } from '../src/db/migrations.js';
 import { createSubscriberRepository } from '../src/db/subscribers.js';
 
+import { createMemoryEmailProvider } from '../src/subscriptions/email.js';
+import { createLifecycle } from '../src/subscriptions/lifecycle.js';
+
 function databaseTarget(url: string | undefined) {
   const parsed = url ? URL.parse(url) : null;
   if (!parsed) return undefined;
@@ -101,6 +104,69 @@ describe('PostgreSQL foundation', () => {
         checksum: expect.stringMatching(/^[a-f0-9]{64}$/),
       })),
     );
+  });
+
+  it('migrates full existing documents and allows withdrawal without losing data', async () => {
+    const legacySchema = `test_${randomUUID().replaceAll('-', '')}`;
+    await admin.query(`CREATE SCHEMA "${legacySchema}"`);
+    const legacy = createPostgresDatabase({
+      connectionString: testUrl,
+      options: `-c search_path=${legacySchema}`,
+    });
+    try {
+      for (const name of migrationNames.filter((name) => name < '0004')) {
+        await legacy.query(await readFile(new URL(name, directory), 'utf8'));
+      }
+      for (const status of ['pending', 'subscribed', 'complained']) {
+        await legacy.query(
+          `WITH original AS (
+             SELECT jsonb_build_object('email', $1::text, 'status', $2::text,
+               'metadata', jsonb_build_object('padding', '')) AS data
+           )
+           INSERT INTO subscribers (data)
+           SELECT jsonb_set(data, '{metadata,padding}',
+             to_jsonb(repeat('x', 65536 - octet_length(data::text)))) FROM original`,
+          [`legacy-${status}@example.test`, status],
+        );
+      }
+      expect(
+        await legacy.query(
+          'SELECT octet_length(data::text) AS size FROM subscribers',
+        ),
+      ).toEqual([{ size: 65536 }, { size: 65536 }, { size: 65536 }]);
+      await legacy.query(
+        await readFile(
+          new URL('0004_withdrawal_document_reserve.sql', directory),
+          'utf8',
+        ),
+      );
+      const repository = createSubscriberRepository(legacy);
+      const lifecycle = createLifecycle(legacy);
+      for (const status of ['pending', 'subscribed', 'complained']) {
+        const row = await repository.getByEmail(
+          `legacy-${status}@example.test`,
+        );
+        expect(row).not.toBeNull();
+        expect(
+          await lifecycle.unsubscribe(row!.id, {
+            credentialId: randomUUID(),
+            requestId: randomUUID(),
+          }),
+        ).toBe(true);
+        const updated = await repository.getById(row!.id);
+        expect(updated?.data.status).toBe(
+          status === 'complained' ? 'complained' : 'unsubscribed',
+        );
+        expect(updated?.data.metadata).toEqual(row?.data.metadata);
+        expect(updated?.data.consent?.withdrawnAt).toEqual(expect.any(String));
+        expect((await repository.history(row!.id)).items[0]?.action).toBe(
+          'unsubscribed',
+        );
+      }
+    } finally {
+      await legacy.close();
+      await admin.query(`DROP SCHEMA "${legacySchema}" CASCADE`);
+    }
   });
 
   it('detects modified files and rolls back pending migrations together', async () => {
@@ -675,5 +741,460 @@ describe('credential administration', () => {
       rows.reduce((total, row) => total + row.count, 0),
     ).toBeGreaterThanOrEqual(20);
     expect(rows.every(({ count }) => count <= 20)).toBe(true);
+  });
+});
+
+describe('subscriber lifecycle', () => {
+  const base = '/api/v1';
+  const admin = createCredentialRepository(db);
+  const future = () => new Date(Date.now() + 3600000).toISOString();
+  const context = () => ({ actorId: null, requestId: randomUUID() });
+  const issue = async (
+    scopes: ('subscribers:read' | 'subscribers:manage' | 'subscribers:stats')[],
+  ) => {
+    const issued = await admin.create(
+      { name: 'Synthetic subscriber operator', scopes, expiresAt: future() },
+      context(),
+    );
+    if (!issued) throw new Error('Unable to create synthetic credential.');
+    return { Authorization: `Bearer ${issued.token}` };
+  };
+
+  function fixture(limit = '100') {
+    const provider = createMemoryEmailProvider();
+    const app = createApp(
+      readConfig({
+        NODE_ENV: 'test',
+        SUBSCRIPTION_PUBLIC_BASE_URL: 'https://api.example.test',
+        SUBSCRIPTION_SENDER: 'news@example.test',
+        SUBSCRIPTION_ORGANISATION: 'Synthetic News',
+        SUBSCRIPTION_REQUESTS_PER_HOUR: limit,
+      }),
+      undefined,
+      admin,
+      { db, provider },
+    );
+    const json = (
+      method: string,
+      path: string,
+      value: unknown,
+      headers: Record<string, string> = {},
+    ) =>
+      app.request(`${base}${path}`, {
+        method,
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify(value),
+      });
+    const form = (path: string, body: Record<string, string>) =>
+      app.request(`${base}${path}`, {
+        method: 'POST',
+        body: new URLSearchParams(body),
+      });
+    const requested = (email: string) =>
+      json('POST', '/subscribe', { email, consent: true, source: 'synthetic' });
+    const links = () => {
+      const sent = provider.messages.at(-1);
+      if (!sent) throw new Error('Missing synthetic confirmation message.');
+      const urls = sent.text
+        .match(/https:\/\/[^\s]+/g)
+        ?.map((url) => new URL(url));
+      const confirm = urls?.[0]?.searchParams.get('token');
+      const unsubscribe = urls?.[1]?.searchParams.get('token');
+      if (!confirm || !unsubscribe)
+        throw new Error('Missing synthetic subscription links.');
+      return { confirm, unsubscribe };
+    };
+    return { app, provider, form, json, links, requested };
+  }
+
+  it('accepts HTML signup and responds identically for new and duplicate email requests', async () => {
+    const x = fixture();
+    const email = 'life-new@example.test';
+    const first = await x.requested(email);
+    const duplicate = await x.requested(email.toUpperCase());
+    expect(first.status).toBe(202);
+    expect(duplicate.status).toBe(202);
+    expect(await duplicate.json()).toEqual(await first.json());
+    expect(x.provider.messages).toHaveLength(1);
+    expect((await subscribers.getByEmail(email))?.data.status).toBe('pending');
+    const form = await x.form('/subscribe', {
+      email: 'life-form@example.test',
+      consent: 'on',
+      source: '',
+    });
+    expect(form.status).toBe(202);
+    expect(form.headers.get('Content-Type')).toContain('text/html');
+    expect(x.provider.messages).toHaveLength(2);
+    expect(
+      (await x.json('POST', '/subscribe', { email, consent: false })).status,
+    ).toBe(400);
+    expect(
+      (await x.json('POST', '/subscribe', { email: 'invalid', consent: true }))
+        .status,
+    ).toBe(400);
+  });
+
+  it('uses hashes, ignores GET scanners, and confirms exactly once under concurrency', async () => {
+    const x = fixture();
+    const email = 'life-confirm@example.test';
+    await x.requested(email);
+    const links = x.links();
+    const scan = await x.app.request(`${base}/confirm?token=${links.confirm}`);
+    expect(scan.status).toBe(200);
+    const row = await subscribers.getByEmail(email);
+    expect(row?.data.status).toBe('pending');
+    const tokens = await db.query(
+      `SELECT encode(token_hash, 'hex') AS hash FROM tokens WHERE subscriber_id = $1`,
+      [row?.id ?? null],
+    );
+    expect(tokens).toContainEqual({
+      hash: createHash('sha256').update(links.confirm).digest('hex'),
+    });
+    expect(JSON.stringify(tokens)).not.toContain(links.confirm);
+    const results = await Promise.all(
+      Array.from({ length: 6 }, () =>
+        x.form('/confirm', { token: links.confirm }),
+      ),
+    );
+    expect(results.map((result) => result.status).sort()).toEqual([
+      200, 400, 400, 400, 400, 400,
+    ]);
+    expect((await subscribers.getByEmail(email))?.data).toMatchObject({
+      status: 'subscribed',
+      consent: {
+        confirmedAt: expect.any(String),
+        requestedAt: expect.any(String),
+      },
+    });
+    const events = await subscribers.history(row?.id ?? '');
+    expect(events.items.map(({ action }) => action)).toEqual([
+      'confirmed',
+      'requested',
+    ]);
+    expect((await x.requested(email)).status).toBe(202);
+    expect(x.provider.messages).toHaveLength(1);
+  });
+
+  it('rejects expired and stale confirmation tokens, and requires a fresh opt-in after unsubscribe', async () => {
+    const x = fixture();
+    const email = 'life-resubscribe@example.test';
+    await x.requested(email);
+    const old = x.links();
+    const subscriber = await subscribers.getByEmail(email);
+    expect(subscriber).not.toBeNull();
+    await db.query(
+      `UPDATE tokens SET expires_at = now() - interval '1 hour',
+      created_at = now() - interval '2 hours' WHERE subscriber_id = $1 AND purpose = 'subscription_confirmation'`,
+      [subscriber?.id ?? null],
+    );
+    expect((await x.form('/confirm', { token: old.confirm })).status).toBe(400);
+    expect(
+      (await x.app.request(`${base}/unsubscribe?token=${old.unsubscribe}`))
+        .status,
+    ).toBe(200);
+    expect((await subscribers.getByEmail(email))?.data.status).toBe('pending');
+
+    const path = `/unsubscribe/one-click?token=${old.unsubscribe}`;
+    expect((await x.form(path, { 'List-Unsubscribe': 'wrong' })).status).toBe(
+      400,
+    );
+    const multipart = new FormData();
+    multipart.set('List-Unsubscribe', 'One-Click');
+    expect(
+      (
+        await x.app.request(`${base}${path}`, {
+          method: 'POST',
+          body: multipart,
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (await x.form(path, { 'List-Unsubscribe': 'One-Click' })).status,
+    ).toBe(200);
+    expect((await subscribers.getByEmail(email))?.data.status).toBe(
+      'unsubscribed',
+    );
+    expect(
+      (await subscribers.history(subscriber?.id ?? '')).items.filter(
+        ({ action }) => action === 'unsubscribed',
+      ),
+    ).toHaveLength(1);
+    expect((await x.requested(email)).status).toBe(202);
+    expect(x.provider.messages).toHaveLength(1);
+
+    await db.query(
+      `UPDATE subscribers SET confirmation_requested_at = now() - interval '1 hour' WHERE id = $1`,
+      [subscriber?.id ?? null],
+    );
+    await x.requested(email);
+    const fresh = x.links();
+    expect(fresh.confirm).not.toBe(old.confirm);
+    expect(
+      (await x.json('POST', '/confirm', { token: old.confirm })).status,
+    ).toBe(400);
+    expect(
+      (await x.json('POST', '/confirm', { token: fresh.confirm })).status,
+    ).toBe(200);
+    expect(
+      (await x.form('/unsubscribe', { token: fresh.unsubscribe })).status,
+    ).toBe(200);
+    expect((await subscribers.getByEmail(email))?.data.status).toBe(
+      'unsubscribed',
+    );
+  });
+
+  it('invalidates a still-live confirmation on withdrawal and preserves suppression', async () => {
+    const x = fixture();
+    const email = 'life-suppressed@example.test';
+    await x.requested(email);
+    const links = x.links();
+    const row = await subscribers.getByEmail(email);
+    await db.query(
+      `UPDATE subscribers SET data = jsonb_set(data, '{status}', '"complained"') WHERE id = $1`,
+      [row?.id ?? null],
+    );
+    const confirm = await x.form('/confirm', { token: links.confirm });
+    expect(confirm.status).toBe(400);
+    expect(
+      (await x.form('/unsubscribe', { token: links.unsubscribe })).status,
+    ).toBe(200);
+    expect((await x.requested(email)).status).toBe(202);
+    expect(x.provider.messages).toHaveLength(1);
+    expect((await subscribers.getByEmail(email))?.data.status).toBe(
+      'complained',
+    );
+
+    const pending = 'life-stale@example.test';
+    await x.requested(pending);
+    const live = x.links();
+    expect(
+      (await x.form('/unsubscribe', { token: live.unsubscribe })).status,
+    ).toBe(200);
+    expect((await x.form('/confirm', { token: live.confirm })).status).toBe(
+      400,
+    );
+    expect((await subscribers.getByEmail(pending))?.data.status).toBe(
+      'unsubscribed',
+    );
+    await subscribers.create({
+      email: 'life-bounced@example.test',
+      status: 'bounced',
+    });
+    expect((await x.requested('life-bounced@example.test')).status).toBe(202);
+    expect(x.provider.messages).toHaveLength(2);
+  });
+
+  it('leaves a concurrent confirmation and withdrawal unsubscribed', async () => {
+    const x = fixture();
+    const email = 'life-withdrawal-race@example.test';
+    await x.requested(email);
+    const links = x.links();
+    const [confirmation, withdrawal] = await Promise.all([
+      x.form('/confirm', { token: links.confirm }),
+      x.form('/unsubscribe', { token: links.unsubscribe }),
+    ]);
+    expect([200, 400]).toContain(confirmation.status);
+    expect(withdrawal.status).toBe(200);
+    expect((await subscribers.getByEmail(email))?.data.status).toBe(
+      'unsubscribed',
+    );
+    expect((await x.form('/confirm', { token: links.confirm })).status).toBe(
+      400,
+    );
+  });
+
+  it('reserves withdrawal space after repeated metadata patches', async () => {
+    const x = fixture();
+    const manage = await issue(['subscribers:manage']);
+    for (const channel of ['public', 'admin'] as const) {
+      const email = `life-full-${channel}@example.test`;
+      await x.requested(email);
+      const links = x.links();
+      expect((await x.form('/confirm', { token: links.confirm })).status).toBe(
+        200,
+      );
+      const row = await subscribers.getByEmail(email);
+      expect(row).not.toBeNull();
+      const path = `/subscribers/${row!.id}/metadata`;
+      for (let i = 0; i < 8; i++) {
+        expect(
+          (
+            await x.json(
+              'PATCH',
+              path,
+              { metadata: { [`part${i}`]: 'x'.repeat(8000) } },
+              manage,
+            )
+          ).status,
+        ).toBe(204);
+      }
+      const [size] = await db.query<{ size: number }>(
+        `SELECT octet_length(jsonb_set(
+           jsonb_set(jsonb_set(data, '{status}', '"pending"'),
+             '{consent}', (data->'consent') - 'withdrawnAt'),
+           '{metadata}', data->'metadata' || '{"last": ""}'::jsonb)::text) AS size
+         FROM subscribers WHERE id = $1`,
+        [row!.id],
+      );
+      expect(size).toBeDefined();
+      const last = 'x'.repeat(65551 - size!.size);
+      expect(
+        (await x.json('PATCH', path, { metadata: { last } }, manage)).status,
+      ).toBe(204);
+      expect(
+        (await x.json('PATCH', path, { metadata: { extra: 'x' } }, manage))
+          .status,
+      ).toBe(400);
+      const before = await subscribers.getById(row!.id);
+      const response =
+        channel === 'public'
+          ? await x.form('/unsubscribe/one-click?token=' + links.unsubscribe, {
+              'List-Unsubscribe': 'One-Click',
+            })
+          : await x.app.request(`${base}/subscribers/${row!.id}/unsubscribe`, {
+              method: 'POST',
+              headers: manage,
+            });
+      expect(response.status).toBe(channel === 'public' ? 200 : 204);
+      const after = await subscribers.getById(row!.id);
+      expect(after?.data.status).toBe('unsubscribed');
+      expect(after?.data.metadata).toEqual(before?.data.metadata);
+      expect(after?.data.consent?.withdrawnAt).toEqual(expect.any(String));
+      expect((await subscribers.history(row!.id)).items[0]).toMatchObject({
+        action: 'unsubscribed',
+        channel,
+      });
+    }
+  });
+
+  it('shares the request budget across instances and serialises the per-email cooldown', async () => {
+    await db.query('DELETE FROM subscription_request_budgets');
+    const a = fixture('3');
+    const b = fixture('3');
+    const email = 'life-budget@example.test';
+    const responses = await Promise.all([
+      a.requested(email),
+      b.requested(email),
+      a.requested(email),
+      b.requested(email),
+    ]);
+    expect(responses.map(({ status }) => status).sort()).toEqual([
+      202, 202, 202, 429,
+    ]);
+    expect(
+      responses
+        .find(({ status }) => status === 429)
+        ?.headers.get('Retry-After'),
+    ).toBe('3600');
+    expect(a.provider.messages.length + b.provider.messages.length).toBe(1);
+    expect((await subscribers.getByEmail(email))?.data.status).toBe('pending');
+  });
+
+  it('enforces admin scopes, isolates metadata updates, and creates audit and consent history', async () => {
+    const x = fixture();
+    const row = await subscribers.create({
+      email: 'life-admin@example.test',
+      status: 'subscribed',
+      consent: { confirmedAt: '2026-01-01T00:00:00Z' },
+      metadata: { existing: true },
+    });
+    const read = await issue(['subscribers:read']);
+    const manage = await issue(['subscribers:manage']);
+    const stats = await issue(['subscribers:stats']);
+    const detail = `${base}/subscribers/${row.id}`;
+    expect((await x.app.request(`${base}/subscribers`)).status).toBe(401);
+    expect((await x.app.request(detail, { headers: stats })).status).toBe(403);
+    expect(
+      (await x.app.request(`${base}/subscribers/stats`, { headers: read }))
+        .status,
+    ).toBe(403);
+    expect(
+      (await x.app.request(`${base}/subscribers/stats`, { headers: stats }))
+        .status,
+    ).toBe(200);
+    const listing = await x.app.request(
+      `${base}/subscribers?emailPrefix=life-admin&status=subscribed&limit=1`,
+      { headers: read },
+    );
+    expect(listing.status).toBe(200);
+    expect((await listing.json()).items).toEqual([
+      expect.objectContaining({ id: row.id, email: row.data.email }),
+    ]);
+    const patch = `/subscribers/${row.id}/metadata`;
+    expect(
+      (await x.json('PATCH', patch, { metadata: { safe: true } }, read)).status,
+    ).toBe(403);
+    expect(
+      (
+        await x.json(
+          'PATCH',
+          patch,
+          { metadata: {}, status: 'pending' },
+          manage,
+        )
+      ).status,
+    ).toBe(400);
+    const changes = await Promise.all([
+      x.json(
+        'PATCH',
+        patch,
+        { metadata: { first: { arbitrary: [1, null] } } },
+        manage,
+      ),
+      x.json(
+        'PATCH',
+        patch,
+        { metadata: { email: 'nested@example.test', status: 'pending' } },
+        manage,
+      ),
+    ]);
+    expect(changes.map(({ status }) => status)).toEqual([204, 204]);
+    const updated = await subscribers.getById(row.id);
+    expect(updated?.data).toMatchObject({
+      email: row.data.email,
+      status: 'subscribed',
+      consent: row.data.consent,
+      metadata: {
+        existing: true,
+        first: { arbitrary: [1, null] },
+        status: 'pending',
+      },
+    });
+    expect(
+      (
+        await x.app.request(`${detail}/unsubscribe`, {
+          method: 'POST',
+          headers: manage,
+        })
+      ).status,
+    ).toBe(204);
+    const history = await x.app.request(`${detail}/history`, { headers: read });
+    expect(history.status).toBe(200);
+    expect(await history.json()).toMatchObject({
+      consent: {
+        withdrawnAt: expect.any(String),
+        confirmedAt: '2026-01-01T00:00:00Z',
+      },
+      items: [
+        expect.objectContaining({ action: 'unsubscribed', channel: 'admin' }),
+      ],
+    });
+    const events = await db.query(
+      `SELECT data FROM audit_events WHERE data->>'resourceId' = $1`,
+      [row.id],
+    );
+    expect(events).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          data: expect.objectContaining({ action: 'subscribers.unsubscribe' }),
+        }),
+        expect.objectContaining({
+          data: expect.objectContaining({
+            action: 'subscribers.updateMetadata',
+          }),
+        }),
+      ]),
+    );
+    expect(JSON.stringify(events)).not.toContain(row.data.email);
   });
 });
