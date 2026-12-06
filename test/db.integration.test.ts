@@ -171,6 +171,76 @@ describe('PostgreSQL foundation', () => {
     }
   });
 
+  it('migrates full pending documents and retries with a maximum-length consent version', async () => {
+    const legacySchema = `test_${randomUUID().replaceAll('-', '')}`;
+    await admin.query(`CREATE SCHEMA "${legacySchema}"`);
+    const legacy = createPostgresDatabase({
+      connectionString: testUrl,
+      options: `-c search_path=${legacySchema}`,
+    });
+    try {
+      for (const name of migrationNames.filter((name) => name < '0006')) {
+        await legacy.query(await readFile(new URL(name, directory), 'utf8'));
+      }
+      for (const consent of [
+        null,
+        { requestedAt: '2026-01-01', version: 'v1' },
+      ]) {
+        const email = `legacy-retry-${consent ? 'versioned' : 'missing'}@example.test`;
+        await legacy.query(
+          `WITH original AS (
+             SELECT jsonb_strip_nulls(jsonb_build_object('email', $1::text,
+               'status', 'pending', 'consent', $2::jsonb,
+               'metadata', jsonb_build_object('padding', ''))) AS data
+           ), normalized AS (
+             SELECT data, octet_length(jsonb_set(data, '{consent}',
+               COALESCE(data->'consent', '{}'::jsonb))::text) AS size FROM original
+           )
+           INSERT INTO subscribers (data)
+           SELECT jsonb_set(data, '{metadata,padding}', to_jsonb(repeat('x', 65551 - size)))
+           FROM normalized`,
+          [email, JSON.stringify(consent)],
+        );
+      }
+      await legacy.query(
+        await readFile(
+          new URL('0006_confirmation_document_reserve.sql', directory),
+          'utf8',
+        ),
+      );
+      const repository = createSubscriberRepository(legacy);
+      const lifecycle = createLifecycle(legacy);
+      const provider = createMemoryEmailProvider();
+      for (const kind of ['missing', 'versioned']) {
+        const email = `legacy-retry-${kind}@example.test`;
+        const before = await repository.getByEmail(email);
+        await lifecycle.requestSubscription(
+          { email, consent: true, source: 's'.repeat(80) },
+          {
+            organisation: 'Synthetic News',
+            sender: 'news@example.test',
+            baseUrl: 'https://api.example.test',
+            confirmationHours: 24,
+            cooldownSeconds: 900,
+            consentVersion: 'v'.repeat(48),
+          },
+          provider,
+        );
+        const after = await repository.getByEmail(email);
+        expect(after?.data.metadata).toEqual(before?.data.metadata);
+        expect(after?.data.consent?.version).toBe('v'.repeat(48));
+        expect((await repository.history(after!.id)).items[0]).toMatchObject({
+          action: 'requested',
+          consent_version: 'v'.repeat(48),
+        });
+      }
+      expect(provider.messages).toHaveLength(2);
+    } finally {
+      await legacy.close();
+      await admin.query(`DROP SCHEMA "${legacySchema}" CASCADE`);
+    }
+  });
+
   it('detects modified files and rolls back pending migrations together', async () => {
     const scratch = await mkdtemp(join(tmpdir(), 'newsletter-migrations-'));
     try {
@@ -1040,15 +1110,22 @@ describe('subscriber lifecycle', () => {
         ).toBe(204);
       }
       const [size] = await db.query<{ size: number }>(
-        `SELECT octet_length(jsonb_set(
-           jsonb_set(jsonb_set(data, '{status}', '"pending"'),
-             '{consent}', (data->'consent') - 'withdrawnAt'),
-           '{metadata}', data->'metadata' || '{"last": ""}'::jsonb)::text) AS size
-         FROM subscribers WHERE id = $1`,
+        `WITH candidate AS (
+           SELECT jsonb_set(data, '{metadata}', data->'metadata' || '{"last": ""}'::jsonb) AS data
+           FROM subscribers WHERE id = $1
+         )
+         SELECT GREATEST(
+           octet_length(jsonb_set(jsonb_set(data, '{status}', '"pending"'),
+             '{consent}', (data->'consent') - 'withdrawnAt')::text),
+           octet_length((data || jsonb_build_object('status', 'pending',
+             'confirmationTokenId', '00000000-0000-0000-0000-000000000000',
+             'consent', jsonb_build_object('requestedAt', repeat('x', 40),
+               'source', repeat('x', 80), 'version', repeat('x', 48))))::text)
+         ) AS size FROM candidate`,
         [row!.id],
       );
       expect(size).toBeDefined();
-      const last = 'x'.repeat(65551 - size!.size);
+      const last = 'x'.repeat(65851 - size!.size);
       expect(
         (await x.json('PATCH', path, { metadata: { last } }, manage)).status,
       ).toBe(204);
@@ -1135,6 +1212,81 @@ describe('subscriber lifecycle', () => {
       [email],
     );
   }
+
+  it('retries a full metadata-patched pending document after a consent version change', async () => {
+    let calls = 0;
+    const first = fixture('100', {
+      version: 'v1',
+      delivery: {
+        async send() {
+          calls++;
+          return { status: 'definitive_failure' };
+        },
+      },
+    });
+    const retry = fixture('100', { version: 'v'.repeat(48) });
+    const email = 'hardening-full-retry@example.test';
+    expect((await first.requested(email)).status).toBe(202);
+    const row = await subscribers.getByEmail(email);
+    const manage = await issue(['subscribers:manage']);
+    const path = `/subscribers/${row!.id}/metadata`;
+    for (let i = 0; i < 8; i++) {
+      expect(
+        (
+          await first.json(
+            'PATCH',
+            path,
+            { metadata: { [`part${i}`]: 'x'.repeat(8000) } },
+            manage,
+          )
+        ).status,
+      ).toBe(204);
+    }
+    const [size] = await db.query<{ size: number }>(
+      `WITH candidate AS (
+         SELECT jsonb_set(data, '{metadata}', data->'metadata' || '{"last": ""}'::jsonb) AS data
+         FROM subscribers WHERE id = $1
+       )
+       SELECT GREATEST(
+         octet_length(jsonb_set(jsonb_set(data, '{status}', '"pending"'),
+           '{consent}', (data->'consent') - 'withdrawnAt')::text),
+         octet_length((data || jsonb_build_object('status', 'pending',
+           'confirmationTokenId', '00000000-0000-0000-0000-000000000000',
+           'consent', jsonb_build_object('requestedAt', repeat('x', 40),
+             'source', repeat('x', 80), 'version', repeat('x', 48))))::text)
+       ) AS size FROM candidate`,
+      [row!.id],
+    );
+    expect(
+      (
+        await first.json(
+          'PATCH',
+          path,
+          { metadata: { last: 'x'.repeat(65851 - size!.size) } },
+          manage,
+        )
+      ).status,
+    ).toBe(204);
+    expect(
+      (await first.json('PATCH', path, { metadata: { extra: 'x' } }, manage))
+        .status,
+    ).toBe(400);
+    const before = await subscribers.getById(row!.id);
+    await ageCooldown(email);
+    expect((await retry.requested(email)).status).toBe(202);
+    expect(calls).toBe(1);
+    expect(retry.provider.messages).toHaveLength(1);
+    const after = await subscribers.getById(row!.id);
+    expect(after?.data.metadata).toEqual(before?.data.metadata);
+    expect(after?.data.consent?.version).toBe('v'.repeat(48));
+    expect((await subscribers.history(row!.id)).items[0]).toMatchObject({
+      action: 'requested',
+      consent_version: 'v'.repeat(48),
+    });
+    expect(
+      (await retry.form('/confirm', { token: retry.links().confirm })).status,
+    ).toBe(200);
+  });
 
   it('recovers definitive failures on demand after cooldown with single-winner, bounded retries', async () => {
     let calls = 0;

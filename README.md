@@ -148,7 +148,7 @@ Use a bearer credential with the exact scope listed below. Requests and response
 | `PATCH /:id/metadata` with JSON `{"metadata":{…}}`                 | `subscribers:manage` |
 | `POST /:id/unsubscribe`                                            | `subscribers:manage` |
 
-Metadata patches merge top-level keys within `data.metadata`. Each submitted metadata object is limited to 8 KiB, six nested levels, and 512 values. Existing-row signup requests cannot overwrite metadata. The database limits subscriber documents to approximately 64 KiB and reserves space for withdrawal, including for previously full documents. Use `nextCursor` as the next request's `after` value. Subscriber and event listings cap `limit` at 100.
+Metadata patches merge top-level keys within `data.metadata`. Each submitted metadata object is limited to 8 KiB, six nested levels, and 512 values. Existing-row signup requests cannot overwrite metadata. The database limits subscriber documents to approximately 64 KiB and reserves space for withdrawal and confirmation recovery, including for previously full documents. Apply migration 0006 before deploying this version. Use `nextCursor` as the next request's `after` value. Subscriber and event listings cap `limit` at 100.
 
 ## Checks and build
 
