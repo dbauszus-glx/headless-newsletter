@@ -1,7 +1,7 @@
 import type { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
-import { credentialInputSchema } from './credentials.js';
+import { credentialInputSchema, credentialPageQuery } from './credentials.js';
 import type { CredentialRepository } from './credentials.js';
 import { authenticate, requireScope } from './middleware.js';
 import type { AuthEnv } from './middleware.js';
@@ -22,11 +22,28 @@ export function registerCredentialRoutes(
     const principal = c.var.principal;
     if (!credentials || !principal)
       throw new Error('Credential service unavailable.');
-    const items = await credentials.list({
-      actorId: principal.credentialId,
-      requestId: c.var.requestId,
-    });
-    return c.json({ items });
+    const query = credentialPageQuery.safeParse(c.req.query());
+    const page =
+      query.success &&
+      (await credentials.list(
+        {
+          actorId: principal.credentialId,
+          requestId: c.var.requestId,
+        },
+        query.data,
+      ));
+    return page
+      ? c.json(page)
+      : c.json(
+          {
+            error: {
+              code: 'INVALID_INPUT',
+              message: 'Invalid credential pagination parameters or cursor.',
+              requestId: c.var.requestId,
+            },
+          },
+          400,
+        );
   });
 
   app.post(

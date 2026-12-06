@@ -13,7 +13,9 @@ function setup() {
       .fn<CredentialRepository['auditAuthenticationFailure']>()
       .mockResolvedValue(undefined),
     audit: vi.fn<CredentialRepository['audit']>().mockResolvedValue(undefined),
-    list: vi.fn<CredentialRepository['list']>().mockResolvedValue([]),
+    list: vi
+      .fn<CredentialRepository['list']>()
+      .mockResolvedValue({ items: [], nextCursor: null }),
     create: vi.fn<CredentialRepository['create']>(),
     revoke: vi.fn<CredentialRepository['revoke']>(),
     rotate: vi.fn<CredentialRepository['rotate']>(),
@@ -105,5 +107,69 @@ describe('protected credential routes', () => {
     expect(credentials.auditAuthenticationFailure).toHaveBeenCalledWith(
       response.headers.get('X-Request-Id'),
     );
+  });
+});
+
+describe('credential listing', () => {
+  const manager = {
+    credentialId: '00000000-0000-4000-8000-000000000001',
+    scopes: ['credentials:manage'] as const,
+  };
+  const cursor = '00000000-0000-4000-8000-000000000002';
+
+  it('forwards parsed pagination and status to the repository', async () => {
+    const { app, credentials, headers } = setup();
+    credentials.authenticate.mockResolvedValue(manager);
+    credentials.list.mockResolvedValue({ items: [], nextCursor: cursor });
+    const response = await app.request(
+      `${path}?after=${cursor}&limit=25&status=revoked`,
+      { headers },
+    );
+    expect(response.status).toBe(200);
+    expect(response.headers.get('Cache-Control')).toBe('no-store');
+    expect(await response.json()).toEqual({ items: [], nextCursor: cursor });
+    expect(credentials.list).toHaveBeenCalledExactlyOnceWith(
+      {
+        actorId: manager.credentialId,
+        requestId: response.headers.get('X-Request-Id'),
+      },
+      { after: cursor, limit: 25, status: 'revoked' },
+    );
+  });
+
+  it('uses repository defaults when no query is given', async () => {
+    const { app, credentials, headers } = setup();
+    credentials.authenticate.mockResolvedValue(manager);
+    expect((await app.request(path, { headers })).status).toBe(200);
+    expect(credentials.list).toHaveBeenCalledWith(expect.anything(), {});
+  });
+
+  it.each([
+    'limit=0',
+    'limit=101',
+    'limit=1.5',
+    'after=invalid',
+    'status=deleted',
+    'unexpected=1',
+  ])('rejects %s without querying credentials', async (query) => {
+    const { app, credentials, headers } = setup();
+    credentials.authenticate.mockResolvedValue(manager);
+    const response = await app.request(`${path}?${query}`, { headers });
+    expect(response.status).toBe(400);
+    expect(response.headers.get('Cache-Control')).toBe('no-store');
+    expect((await response.json()).error).toMatchObject({
+      code: 'INVALID_INPUT',
+      requestId: response.headers.get('X-Request-Id'),
+    });
+    expect(credentials.list).not.toHaveBeenCalled();
+  });
+
+  it('returns 400 for an unknown cursor reported by the repository', async () => {
+    const { app, credentials, headers } = setup();
+    credentials.authenticate.mockResolvedValue(manager);
+    credentials.list.mockResolvedValue(null);
+    const response = await app.request(`${path}?after=${cursor}`, { headers });
+    expect(response.status).toBe(400);
+    expect((await response.json()).error.code).toBe('INVALID_INPUT');
   });
 });

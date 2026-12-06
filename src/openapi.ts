@@ -1,5 +1,8 @@
 import { z } from 'zod';
-import { credentialInputSchema } from './auth/credentials.js';
+import {
+  credentialInputSchema,
+  credentialStatusSchema,
+} from './auth/credentials.js';
 import { credentialsPath } from './auth/routes.js';
 import { scopeSchema } from './auth/scopes.js';
 import { subscribersPath } from './subscriptions/admin.js';
@@ -434,12 +437,30 @@ export const openApi = {
     [credentialsPath]: {
       get: {
         operationId: 'listCredentials',
-        description: 'Requires credentials:manage.',
+        description:
+          'Requires credentials:manage. Lists active credentials by default, ordered by creation time descending then ID ascending.',
         security: credentialSecurity,
+        parameters: [
+          ...pageParameters,
+          {
+            name: 'status',
+            in: 'query',
+            schema: {
+              ...z.toJSONSchema(credentialStatusSchema),
+              default: 'active',
+            },
+          },
+        ],
         responses: {
           200: jsonResponse(
             'Credential metadata without secrets.',
-            z.toJSONSchema(z.object({ items: z.array(credential) })),
+            z.toJSONSchema(
+              z.object({ items: z.array(credential), nextCursor: cursor }),
+            ),
+          ),
+          400: jsonResponse(
+            'Invalid pagination parameters or unknown cursor.',
+            z.toJSONSchema(errorSchema),
           ),
           ...credentialResponses,
         },

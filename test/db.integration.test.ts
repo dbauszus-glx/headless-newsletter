@@ -9,6 +9,10 @@ import { createCredentialRepository } from '../src/auth/credentials.js';
 import { bearerDigest, generateToken } from '../src/auth/tokens.js';
 import { readConfig } from '../src/config.js';
 import { createPostgresDatabase } from '../src/db/database.js';
+import {
+  cleanExpiredTokens,
+  reportAbandonedPending,
+} from '../src/db/retention.js';
 import { runMigrations } from '../src/db/migrations.js';
 import { createSubscriberRepository } from '../src/db/subscribers.js';
 
@@ -35,9 +39,11 @@ const { DATABASE_URL: testUrl } = readConfig({
 if (
   !testUrl ||
   new URL(testUrl).pathname !== '/headless_newsletter_test' ||
-  [process.env.DATABASE_URL, process.env.DATABASE_URL_DIRECT].some(
-    (url) => databaseTarget(url) === databaseTarget(testUrl),
-  ) ||
+  [
+    process.env.DATABASE_URL,
+    process.env.DATABASE_URL_DIRECT,
+    process.env.DATABASE_URL_MAINTENANCE,
+  ].some((url) => databaseTarget(url) === databaseTarget(testUrl)) ||
   process.env.NODE_ENV === 'production'
 ) {
   throw new Error(
@@ -566,7 +572,7 @@ describe('credential administration', () => {
       scopes: ['credentials:manage'],
     });
     expect(
-      (await credentials.list(context())).find(
+      (await credentials.list(context()))?.items.find(
         ({ id }) => id === issued.credential.id,
       )?.lastUsedAt,
     ).toBeInstanceOf(Date);
@@ -1566,4 +1572,285 @@ describe('subscriber lifecycle', () => {
     );
     expect(JSON.stringify(events)).not.toContain(row.data.email);
   });
+  it('bounds cleanup, respects grace, and preserves live tokens and subscriber history', async () => {
+    const x = fixture();
+    const abandoned = 'retention-fresh-signup@example.test';
+    await x.requested(abandoned);
+    const stale = x.links();
+    const pending = await subscribers.getByEmail(abandoned);
+    await db.query(
+      `UPDATE tokens SET created_at = now() - interval '12 days',
+      expires_at = now() - interval '10 days'
+      WHERE subscriber_id = $1 AND purpose = 'subscription_confirmation'`,
+      [pending?.id ?? null],
+    );
+    await db.query(
+      `UPDATE subscribers SET confirmation_requested_at = now() - interval '11 days',
+      confirmation_delivery_expires_at = now() - interval '10 days' WHERE id = $1`,
+      [pending?.id ?? null],
+    );
+    const suppressed = await subscribers.create({
+      email: 'retention-suppressed@example.test',
+      status: 'complained',
+    });
+    const expired = generateToken();
+    const recent = generateToken();
+    await db.query(
+      `INSERT INTO tokens (subscriber_id, token_hash, purpose, created_at, expires_at)
+      SELECT $1, decode(digest, 'hex'), 'unsubscribe', now() - interval '20 days', now() - age
+      FROM (VALUES ($2::text, interval '15 days'), ($3::text, interval '2 days')) AS fixture(digest, age)`,
+      [suppressed.id, expired.digest, recent.digest],
+    );
+    const active = 'retention-live@example.test';
+    await x.requested(active);
+    const live = x.links();
+    const [first, confirmation] = await Promise.all([
+      cleanExpiredTokens(db, 7, 1, randomUUID()),
+      x.form('/confirm', { token: live.confirm }),
+    ]);
+    expect(first.deleted).toBe(1);
+    expect(confirmation.status).toBe(200);
+    expect(await cleanExpiredTokens(db, 7, 1, randomUUID())).toEqual({
+      deleted: 1,
+    });
+    expect(await cleanExpiredTokens(db, 7, 1, randomUUID())).toEqual({
+      deleted: 0,
+    });
+    expect(
+      await db.query(
+        "SELECT id FROM tokens WHERE token_hash = decode($1, 'hex')",
+        [recent.digest],
+      ),
+    ).toHaveLength(1);
+    expect(
+      (await x.form('/unsubscribe', { token: live.unsubscribe })).status,
+    ).toBe(200);
+    expect((await x.form('/confirm', { token: stale.confirm })).status).toBe(
+      400,
+    );
+    expect((await x.requested(abandoned)).status).toBe(202);
+    expect(
+      (await x.form('/confirm', { token: x.links().confirm })).status,
+    ).toBe(200);
+    expect(
+      (await x.form('/unsubscribe', { token: stale.unsubscribe })).status,
+    ).toBe(200);
+    expect((await subscribers.getById(suppressed.id))?.data.status).toBe(
+      'complained',
+    );
+    expect(
+      (await subscribers.history(pending?.id ?? '')).items.map(
+        ({ action }) => action,
+      ),
+    ).toEqual(['unsubscribed', 'confirmed', 'requested', 'requested']);
+    expect(
+      await db.query(
+        `SELECT data FROM audit_events WHERE data->>'action' = 'maintenance.expiredTokens'`,
+      ),
+    ).toEqual(
+      expect.arrayContaining(
+        [0, 1].map((deleted) => ({
+          data: {
+            action: 'maintenance.expiredTokens',
+            outcome: 'allowed',
+            credentialId: null,
+            requestId: expect.stringMatching(/^[0-9a-f-]{36}$/),
+            resourceId: null,
+            deleted,
+          },
+        })),
+      ),
+    );
+  });
+
+  it('skips locked expired tokens and deletes them in a later batch', async () => {
+    const subscriber = await subscribers.create({
+      email: 'retention-locked@example.test',
+      status: 'complained',
+    });
+    const locked = generateToken();
+    const unlocked = generateToken();
+    await db.query(
+      `INSERT INTO tokens (subscriber_id, token_hash, purpose, created_at, expires_at)
+      SELECT $1, decode(digest, 'hex'), 'unsubscribe', now() - interval '20 days', now() - age
+      FROM (VALUES ($2::text, interval '15 days'), ($3::text, interval '10 days')) AS fixture(digest, age)`,
+      [subscriber.id, locked.digest, unlocked.digest],
+    );
+
+    let lockAcquired!: () => void;
+    let releaseLock!: () => void;
+    const acquired = new Promise<void>((resolve) => {
+      lockAcquired = resolve;
+    });
+    const hold = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    const holdingTransaction = db.transaction(async (connection) => {
+      await connection.query(
+        "SELECT id FROM tokens WHERE token_hash = decode($1, 'hex') FOR UPDATE",
+        [locked.digest],
+      );
+      lockAcquired();
+      await hold;
+    });
+    await acquired;
+
+    try {
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      const cleanup = await Promise.race([
+        cleanExpiredTokens(db, 0, 1, randomUUID()),
+        new Promise<never>((_, reject) => {
+          timeout = setTimeout(
+            () => reject(new Error('Token cleanup waited on a locked row.')),
+            2000,
+          );
+        }),
+      ]).finally(() => {
+        if (timeout) clearTimeout(timeout);
+      });
+      expect(cleanup).toEqual({ deleted: 1 });
+    } finally {
+      releaseLock();
+      await holdingTransaction;
+    }
+
+    expect(
+      await db.query(
+        "SELECT id FROM tokens WHERE token_hash = decode($1, 'hex')",
+        [locked.digest],
+      ),
+    ).toHaveLength(1);
+    expect(
+      await db.query(
+        "SELECT id FROM tokens WHERE token_hash = decode($1, 'hex')",
+        [unlocked.digest],
+      ),
+    ).toHaveLength(0);
+    expect(await cleanExpiredTokens(db, 0, 1, randomUUID())).toEqual({
+      deleted: 1,
+    });
+    expect(
+      await db.query(
+        "SELECT id FROM tokens WHERE token_hash = decode($1, 'hex')",
+        [locked.digest],
+      ),
+    ).toHaveLength(0);
+  });
+
+  it('reports old pending candidates without mutating state or history', async () => {
+    const subscriber = await subscribers.create({
+      email: 'retention-report@example.test',
+      status: 'pending',
+    });
+    await db.query(
+      "UPDATE subscribers SET created_at = now() - interval '120 days' WHERE id = $1",
+      [subscriber.id],
+    );
+    const original = await subscribers.getById(subscriber.id);
+    expect(await reportAbandonedPending(db, 180, 1)).toEqual({ candidates: 0 });
+    expect(await reportAbandonedPending(db, 90, 1)).toEqual({ candidates: 1 });
+    expect(await reportAbandonedPending(db, 90, 1)).toEqual({ candidates: 1 });
+    expect(await subscribers.getById(subscriber.id)).toEqual(original);
+  });
+});
+
+it('pages credential metadata stably across equal creation times and status filters', async () => {
+  const credentials = createCredentialRepository(db);
+  const manager = await credentials.create(
+    {
+      name: 'Synthetic paging manager',
+      scopes: ['credentials:manage'],
+      expiresAt: new Date(Date.now() + 3600000).toISOString(),
+    },
+    { actorId: null, requestId: randomUUID() },
+  );
+  if (!manager) throw new Error('Could not create synthetic manager.');
+  const app = createApp({ NODE_ENV: 'test' }, undefined, credentials);
+  const path = '/api/v1/credentials';
+  const headers = { Authorization: `Bearer ${manager.token}` };
+  const tokens = [generateToken(), generateToken(), generateToken()];
+  const ids = [randomUUID(), randomUUID(), randomUUID()].sort();
+  const expiredToken = generateToken();
+  const [expiredFixture] = await db.query<{ id: string }>(
+    `INSERT INTO credentials (token_hash, scopes, created_at, expires_at)
+    VALUES (decode($1, 'hex'), ARRAY['audit:read'], now() - interval '2 days', now() - interval '1 day')
+    RETURNING id`,
+    [expiredToken.digest],
+  );
+  if (!expiredFixture) throw new Error('Could not create expired fixture.');
+  tokens.push(expiredToken);
+  await db.query(
+    `INSERT INTO credentials (id, token_hash, scopes, expires_at, created_at)
+    SELECT id, decode(digest, 'hex'), ARRAY['audit:read'], now() + interval '3 days',
+      statement_timestamp() + interval '1 day'
+    FROM (VALUES ($1::uuid, $4::text), ($2::uuid, $5::text), ($3::uuid, $6::text)) AS fixture(id, digest)`,
+    [...ids, ...tokens.slice(0, 3).map(({ digest }) => digest)],
+  );
+  const page = async (query: string) => {
+    const response = await app.request(path + query, { headers });
+    expect(response.status).toBe(200);
+    expect(response.headers.get('Cache-Control')).toBe('no-store');
+    const text = await response.text();
+    for (const { token, digest } of tokens) {
+      expect(text).not.toContain(token);
+      expect(text).not.toContain(digest);
+    }
+    const [audit] = await db.query<{ count: number }>(
+      `SELECT count(*)::int AS count FROM audit_events WHERE data->>'action' = 'credentials.list' AND data->>'requestId' = $1`,
+      [response.headers.get('X-Request-Id')],
+    );
+    expect(audit?.count).toBe(1);
+    return JSON.parse(text) as {
+      items: { id: string }[];
+      nextCursor: string | null;
+    };
+  };
+  // Follow cursors so results do not depend on rows left by other tests.
+  const all = async (status = '') => {
+    const seen: { id: string }[] = [];
+    let cursor: string | null = null;
+    do {
+      const result = await page(
+        `?limit=100${status}${cursor ? `&after=${cursor}` : ''}`,
+      );
+      seen.push(...result.items);
+      cursor = result.nextCursor;
+    } while (cursor);
+    return seen;
+  };
+  const first = await page('?limit=2');
+  expect(first.items.map(({ id }) => id)).toEqual(ids.slice(0, 2));
+  expect(first.nextCursor).toBe(ids[1]);
+  const second = await page(`?after=${first.nextCursor}&limit=1`);
+  expect(second.items.map(({ id }) => id)).toEqual(ids.slice(2));
+  const last = await all();
+  const lastId = last.at(-1)?.id;
+  expect(lastId).toBeDefined();
+  expect(await page(`?after=${lastId}&limit=1`)).toEqual({
+    items: [],
+    nextCursor: null,
+  });
+  const expired = (await all('&status=expired')).map(({ id }) => id);
+  expect(expired).toContain(expiredFixture.id);
+  expect(expired).not.toContain(manager.credential.id);
+  expect(last.map(({ id }) => id)).not.toContain(expiredFixture.id);
+  expect(last).toHaveLength(new Set(last.map(({ id }) => id)).size);
+  for (const query of [
+    '?limit=101',
+    '?after=invalid',
+    `?after=${randomUUID()}`,
+  ]) {
+    expect((await app.request(path + query, { headers })).status).toBe(400);
+  }
+  const target = ids[0];
+  if (!target) throw new Error('Expected synthetic credential.');
+  await db.query(
+    'UPDATE credentials SET revoked_at = created_at WHERE id = $1',
+    [target],
+  );
+  expect(await all('&status=revoked')).toContainEqual(
+    expect.objectContaining({ id: target }),
+  );
+  expect((await all()).map(({ id }) => id)).not.toContain(target);
+  expect((await app.request(path + '?limit=1')).status).toBe(401);
 });

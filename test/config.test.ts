@@ -75,3 +75,15 @@ it('validates the direct migration URL independently', () => {
     /^Invalid configuration: DATABASE_URL_DIRECT must be a PostgreSQL connection URL\.$/,
   );
 });
+
+it('validates the maintenance URL independently of the migration URL', () => {
+  const maintenance = 'postgresql://maintenance@localhost/isolated';
+  const config = readConfig({ DATABASE_URL_MAINTENANCE: maintenance });
+  expect(config).toMatchObject({ DATABASE_URL_MAINTENANCE: maintenance });
+  expect(config.DATABASE_URL_DIRECT).toBeUndefined();
+  expect(() =>
+    readConfig({ DATABASE_URL_MAINTENANCE: 'private-invalid-value' }),
+  ).toThrow(
+    /^Invalid configuration: DATABASE_URL_MAINTENANCE must be a PostgreSQL connection URL\.$/,
+  );
+});
