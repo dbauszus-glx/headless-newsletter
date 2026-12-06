@@ -13,6 +13,7 @@ import { runMigrations } from '../src/db/migrations.js';
 import { createSubscriberRepository } from '../src/db/subscribers.js';
 
 import { createMemoryEmailProvider } from '../src/subscriptions/email.js';
+import { createLifecycle } from '../src/subscriptions/lifecycle.js';
 
 function databaseTarget(url: string | undefined) {
   const parsed = url ? URL.parse(url) : null;
@@ -103,6 +104,69 @@ describe('PostgreSQL foundation', () => {
         checksum: expect.stringMatching(/^[a-f0-9]{64}$/),
       })),
     );
+  });
+
+  it('migrates full existing documents and allows withdrawal without losing data', async () => {
+    const legacySchema = `test_${randomUUID().replaceAll('-', '')}`;
+    await admin.query(`CREATE SCHEMA "${legacySchema}"`);
+    const legacy = createPostgresDatabase({
+      connectionString: testUrl,
+      options: `-c search_path=${legacySchema}`,
+    });
+    try {
+      for (const name of migrationNames.filter((name) => name < '0004')) {
+        await legacy.query(await readFile(new URL(name, directory), 'utf8'));
+      }
+      for (const status of ['pending', 'subscribed', 'complained']) {
+        await legacy.query(
+          `WITH original AS (
+             SELECT jsonb_build_object('email', $1::text, 'status', $2::text,
+               'metadata', jsonb_build_object('padding', '')) AS data
+           )
+           INSERT INTO subscribers (data)
+           SELECT jsonb_set(data, '{metadata,padding}',
+             to_jsonb(repeat('x', 65536 - octet_length(data::text)))) FROM original`,
+          [`legacy-${status}@example.test`, status],
+        );
+      }
+      expect(
+        await legacy.query(
+          'SELECT octet_length(data::text) AS size FROM subscribers',
+        ),
+      ).toEqual([{ size: 65536 }, { size: 65536 }, { size: 65536 }]);
+      await legacy.query(
+        await readFile(
+          new URL('0004_withdrawal_document_reserve.sql', directory),
+          'utf8',
+        ),
+      );
+      const repository = createSubscriberRepository(legacy);
+      const lifecycle = createLifecycle(legacy);
+      for (const status of ['pending', 'subscribed', 'complained']) {
+        const row = await repository.getByEmail(
+          `legacy-${status}@example.test`,
+        );
+        expect(row).not.toBeNull();
+        expect(
+          await lifecycle.unsubscribe(row!.id, {
+            credentialId: randomUUID(),
+            requestId: randomUUID(),
+          }),
+        ).toBe(true);
+        const updated = await repository.getById(row!.id);
+        expect(updated?.data.status).toBe(
+          status === 'complained' ? 'complained' : 'unsubscribed',
+        );
+        expect(updated?.data.metadata).toEqual(row?.data.metadata);
+        expect(updated?.data.consent?.withdrawnAt).toEqual(expect.any(String));
+        expect((await repository.history(row!.id)).items[0]?.action).toBe(
+          'unsubscribed',
+        );
+      }
+    } finally {
+      await legacy.close();
+      await admin.query(`DROP SCHEMA "${legacySchema}" CASCADE`);
+    }
   });
 
   it('detects modified files and rolls back pending migrations together', async () => {
@@ -937,6 +1001,70 @@ describe('subscriber lifecycle', () => {
     expect((await x.form('/confirm', { token: links.confirm })).status).toBe(
       400,
     );
+  });
+
+  it('reserves withdrawal space after repeated metadata patches', async () => {
+    const x = fixture();
+    const manage = await issue(['subscribers:manage']);
+    for (const channel of ['public', 'admin'] as const) {
+      const email = `life-full-${channel}@example.test`;
+      await x.requested(email);
+      const links = x.links();
+      expect((await x.form('/confirm', { token: links.confirm })).status).toBe(
+        200,
+      );
+      const row = await subscribers.getByEmail(email);
+      expect(row).not.toBeNull();
+      const path = `/subscribers/${row!.id}/metadata`;
+      for (let i = 0; i < 8; i++) {
+        expect(
+          (
+            await x.json(
+              'PATCH',
+              path,
+              { metadata: { [`part${i}`]: 'x'.repeat(8000) } },
+              manage,
+            )
+          ).status,
+        ).toBe(204);
+      }
+      const [size] = await db.query<{ size: number }>(
+        `SELECT octet_length(jsonb_set(
+           jsonb_set(jsonb_set(data, '{status}', '"pending"'),
+             '{consent}', (data->'consent') - 'withdrawnAt'),
+           '{metadata}', data->'metadata' || '{"last": ""}'::jsonb)::text) AS size
+         FROM subscribers WHERE id = $1`,
+        [row!.id],
+      );
+      expect(size).toBeDefined();
+      const last = 'x'.repeat(65551 - size!.size);
+      expect(
+        (await x.json('PATCH', path, { metadata: { last } }, manage)).status,
+      ).toBe(204);
+      expect(
+        (await x.json('PATCH', path, { metadata: { extra: 'x' } }, manage))
+          .status,
+      ).toBe(400);
+      const before = await subscribers.getById(row!.id);
+      const response =
+        channel === 'public'
+          ? await x.form('/unsubscribe/one-click?token=' + links.unsubscribe, {
+              'List-Unsubscribe': 'One-Click',
+            })
+          : await x.app.request(`${base}/subscribers/${row!.id}/unsubscribe`, {
+              method: 'POST',
+              headers: manage,
+            });
+      expect(response.status).toBe(channel === 'public' ? 200 : 204);
+      const after = await subscribers.getById(row!.id);
+      expect(after?.data.status).toBe('unsubscribed');
+      expect(after?.data.metadata).toEqual(before?.data.metadata);
+      expect(after?.data.consent?.withdrawnAt).toEqual(expect.any(String));
+      expect((await subscribers.history(row!.id)).items[0]).toMatchObject({
+        action: 'unsubscribed',
+        channel,
+      });
+    }
   });
 
   it('shares the request budget across instances and serialises the per-email cooldown', async () => {

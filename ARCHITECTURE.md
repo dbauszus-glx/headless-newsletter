@@ -6,7 +6,7 @@ A Hono application runs on the Vercel Node.js runtime. REST is the main integrat
 
 ## Storage and transactions
 
-The SQL files in [migrations](migrations/) target PostgreSQL 14+. Subscriber documents are JSON objects with mandatory string `email` and enum `status`, optional object-valued `consent`, `preferences` and `metadata`, and arbitrary additional JSON properties. The repository strips surrounding whitespace and lowercases the entire ASCII address, without provider-specific aliasing. PostgreSQL independently checks the required values, basic email format and a 64 KiB document limit. A unique index on lowercased email with C collation and a composite expression index on status and ID support common lookups. Prefix filtering starts with a literal prefix and can scan matching rows. A general JSONB GIN index can wait for a measured query need.
+The SQL files in [migrations](migrations/) target PostgreSQL 14+. Subscriber documents are JSON objects with mandatory string `email` and enum `status`, optional object-valued `consent`, `preferences` and `metadata`, and arbitrary additional JSON properties. The repository strips surrounding whitespace and lowercases the entire ASCII address, without provider-specific aliasing. PostgreSQL independently checks the required values, basic email format and an approximately 64 KiB document limit, with reserved space for withdrawal. A unique index on lowercased email with C collation and a composite expression index on status and ID support common lookups. Prefix filtering starts with a literal prefix and can scan matching rows. A general JSONB GIN index can wait for a measured query need.
 
 ### Relational columns
 
