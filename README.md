@@ -27,7 +27,7 @@ curl -fsS http://127.0.0.1:3000/api/v1/health
 # {"status":"ok"}
 
 curl -i http://127.0.0.1:3000/api/v1/ready
-# 200 if PostgreSQL is reachable, otherwise 503
+# 200 when PostgreSQL is reachable and its migration history is current
 
 curl -fsS http://127.0.0.1:3000/api/v1/openapi.json
 ```
@@ -58,7 +58,7 @@ npm run db:status
 
 The default application driver is `neon` (HTTP). Set `DATABASE_DRIVER=postgres` to use ordinary PostgreSQL over TCP. The migration commands always use PostgreSQL over TCP with `DATABASE_URL_DIRECT`. Process environment settings take precedence over the local files. See [database privileges and recovery](SECURITY.md#database-privileges-and-recovery).
 
-Migrations run only on explicit invocation. Applied migration files are immutable. Add a new version for schema changes. Readiness checks connectivity with `SELECT 1` and does not check schema version, so a deployment check should include migration status.
+Migrations run only on explicit invocation. Applied migration files are immutable. Add a new version for schema changes and update the runtime manifest in `src/db/schema.ts`. Readiness checks that the database is reachable and that its history records every migration required by the running build. Missing or unreadable history returns a generic `503`. Readiness allows later migrations and does not check checksums or schema drift. Use `npm run db:status` for checksum verification.
 
 ## Bootstrap and test API credentials
 
@@ -106,7 +106,7 @@ See the [credential policy](SECURITY.md#credential-policy) for suggested scopes 
 
 ## Subscriber lifecycle
 
-Apply the migrations explicitly before using these endpoints. The API uses double opt-in and keeps privacy-sensitive responses out of shared caches.
+Apply the migrations explicitly before using these endpoints. The API uses double opt-in and keeps privacy-sensitive responses out of shared caches. Accepted signup requests return before address-specific work and confirmation delivery. A `202` acknowledges scheduling, not delivery.
 
 | Method and path                              | Behaviour                                                                                                                                                                                                                                  |
 | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -181,6 +181,8 @@ npm run build
 Run `npm run format` to apply formatting. To run the compiled local server, use `npm start` after building. Set `NODE_ENV=production` in its environment for production headers when serving it behind HTTPS.
 
 ## PostgreSQL integration tests
+
+GitHub Actions runs the integration suite on pull requests and pushes to `main` using a disposable PostgreSQL 14 service. The suite applies and verifies migrations from an empty schema with synthetic fixtures and no repository secrets.
 
 Use a separate disposable PostgreSQL database named `headless_newsletter_test` and a test role that can create schemas there. A local PostgreSQL instance is sufficient. Set `TEST_DATABASE_URL` in the shell or follow these commands from the repository root:
 

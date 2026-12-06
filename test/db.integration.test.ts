@@ -8,6 +8,7 @@ import { createApp } from '../src/api.js';
 import { createCredentialRepository } from '../src/auth/credentials.js';
 import { bearerDigest, generateToken } from '../src/auth/tokens.js';
 import { readConfig } from '../src/config.js';
+import type { SqlExecutor } from '../src/db/database.js';
 import { createPostgresDatabase } from '../src/db/database.js';
 import {
   cleanExpiredTokens,
@@ -844,9 +845,12 @@ describe('subscriber lifecycle', () => {
       delivery?: EmailProvider;
       version?: string;
       actionLimit?: string;
+      database?: SqlExecutor;
     } = {},
   ) {
     const provider = createMemoryEmailProvider();
+    const background: Promise<void>[] = [];
+    const drain = () => Promise.all(background.splice(0));
     const app = createApp(
       readConfig({
         NODE_ENV: 'test',
@@ -859,7 +863,11 @@ describe('subscriber lifecycle', () => {
       }),
       undefined,
       admin,
-      { db, provider: options.delivery ?? provider },
+      {
+        db: options.database ?? db,
+        provider: options.delivery ?? provider,
+        waitUntil: (work) => background.push(work),
+      },
     );
     const json = (
       method: string,
@@ -877,8 +885,13 @@ describe('subscriber lifecycle', () => {
         method: 'POST',
         body: new URLSearchParams(body),
       });
-    const requested = (email: string) =>
+    const submit = (email: string) =>
       json('POST', '/subscribe', { email, consent: true, source: 'synthetic' });
+    const requested = async (email: string) => {
+      const response = await submit(email);
+      await drain();
+      return response;
+    };
     const links = () => {
       const sent = provider.messages.at(-1);
       if (!sent) throw new Error('Missing synthetic confirmation message.');
@@ -891,7 +904,7 @@ describe('subscriber lifecycle', () => {
         throw new Error('Missing synthetic subscription links.');
       return { confirm, unsubscribe };
     };
-    return { app, provider, form, json, links, requested };
+    return { app, provider, form, json, links, requested, submit, drain };
   }
 
   it('accepts HTML signup and responds identically for new and duplicate email requests', async () => {
@@ -909,6 +922,7 @@ describe('subscriber lifecycle', () => {
       consent: 'on',
       source: '',
     });
+    await x.drain();
     expect(form.status).toBe(202);
     expect(form.headers.get('Content-Type')).toContain('text/html');
     expect(x.provider.messages).toHaveLength(2);
@@ -1359,16 +1373,21 @@ describe('subscriber lifecycle', () => {
       },
     });
     const email = 'hardening-ambiguous@example.test';
-    const initial = x.requested(email);
+    const response = await x.submit(email);
+    const completion = x.drain();
+    // The HTTP response arrived even while the provider has not resolved.
+    expect(response.status).toBe(202);
     await started;
     try {
       await ageCooldown(email);
-      expect((await x.requested(email)).status).toBe(202);
+      const whileHeld = await x.requested(email);
+      expect(whileHeld.status).toBe(202);
+      expect(await whileHeld.json()).toEqual(await response.clone().json());
       expect(calls).toBe(1);
     } finally {
       finish?.();
+      await completion;
     }
-    const response = await initial;
     const duplicate = await x.requested(email);
     expect(response.status).toBe(202);
     expect(await duplicate.json()).toEqual(await response.json());
@@ -1391,6 +1410,50 @@ describe('subscriber lifecycle', () => {
     await ageCooldown(email);
     expect((await x.requested(email)).status).toBe(202);
     expect(calls).toBe(2);
+  });
+
+  it('holds a reserved attempt when finalising after the response fails', async () => {
+    let sends = 0;
+    const x = fixture('100', {
+      database: {
+        query(text, parameters) {
+          if (text.includes('SET confirmation_delivery_state = $3')) {
+            throw new Error(
+              'Synthetic loss of the database connection after provider acceptance',
+            );
+          }
+          return db.query(text, parameters);
+        },
+      },
+      delivery: {
+        async send() {
+          sends++;
+          return {
+            status: 'accepted',
+            messageId: 'synthetic-accepted-before-interruption',
+          };
+        },
+      },
+    });
+    const email = 'async-interrupted@example.test';
+    expect((await x.submit(email)).status).toBe(202);
+    await x.drain();
+    const row = await subscribers.getByEmail(email);
+    expect(
+      await db.query(
+        `SELECT confirmation_delivery_state FROM subscribers WHERE id = $1`,
+        [row?.id ?? null],
+      ),
+    ).toEqual([{ confirmation_delivery_state: 'sending' }]);
+    expect(
+      await db.query(
+        `SELECT data FROM tokens WHERE subscriber_id = $1 AND purpose = 'subscription_confirmation'`,
+        [row?.id ?? null],
+      ),
+    ).toEqual([{ data: { delivery: 'sending' } }]);
+    await ageCooldown(email);
+    expect((await x.requested(email)).status).toBe(202);
+    expect(sends).toBe(1);
   });
 
   it('keeps server-selected consent versions through redeploy, withdrawal and resubscription', async () => {

@@ -229,7 +229,7 @@ export const openApi = {
       post: {
         operationId: 'requestSubscription',
         description:
-          'Request a double opt-in email. Accepted responses never disclose registration or suppression status. Forms use consent=on or consent=true.',
+          'Request asynchronous double opt-in processing. Accepted responses never disclose registration or suppression status. Forms use consent=on or consent=true.',
         requestBody: {
           required: true,
           content: {
@@ -550,10 +550,11 @@ export const openApi = {
     [readinessPath]: {
       get: {
         operationId: 'getReadiness',
-        description: 'Checks database connectivity. Results are not cacheable.',
+        description:
+          'Checks database connectivity and the migration history required by this build. Results are not cacheable.',
         responses: {
           200: jsonResponse(
-            'The database is reachable.',
+            'The database is reachable and the required migrations are recorded.',
             z.toJSONSchema(z.object({ status: z.literal('ready') })),
           ),
           503: jsonResponse(

@@ -30,10 +30,14 @@ export function createApp(
   config: ReturnType<typeof readConfig>,
   probe?: () => Promise<void>,
   credentials?: ReturnType<typeof createCredentialRepository>,
-  subscriptionDependencies?: { db?: SqlExecutor; provider?: EmailProvider },
+  subscriptionDependencies?: {
+    db?: SqlExecutor;
+    provider?: EmailProvider;
+    waitUntil?: (work: Promise<void>) => void;
+  },
 ) {
   const db = createRuntimeDatabase(config.DATABASE_URL, config.DATABASE_DRIVER);
-  probe ??= db?.checkConnection;
+  probe ??= db?.checkSchema;
   credentials ??= db && createCredentialRepository(db);
   const subscriptionDb = subscriptionDependencies?.db ?? db;
   const lifecycle = subscriptionDb && createLifecycle(subscriptionDb);
@@ -125,6 +129,7 @@ export function createApp(
     lifecycle,
     provider,
     subscriptionSettings,
+    subscriptionDependencies?.waitUntil,
   );
   registerSubscriberAdminRoutes(
     app,
