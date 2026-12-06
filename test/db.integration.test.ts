@@ -15,6 +15,8 @@ import { createSubscriberRepository } from '../src/db/subscribers.js';
 import { createMemoryEmailProvider } from '../src/subscriptions/email.js';
 import { createLifecycle } from '../src/subscriptions/lifecycle.js';
 
+import type { EmailProvider } from '../src/subscriptions/email.js';
+
 function databaseTarget(url: string | undefined) {
   const parsed = url ? URL.parse(url) : null;
   if (!parsed) return undefined;
@@ -760,7 +762,14 @@ describe('subscriber lifecycle', () => {
     return { Authorization: `Bearer ${issued.token}` };
   };
 
-  function fixture(limit = '100') {
+  function fixture(
+    limit = '100',
+    options: {
+      delivery?: EmailProvider;
+      version?: string;
+      actionLimit?: string;
+    } = {},
+  ) {
     const provider = createMemoryEmailProvider();
     const app = createApp(
       readConfig({
@@ -769,10 +778,12 @@ describe('subscriber lifecycle', () => {
         SUBSCRIPTION_SENDER: 'news@example.test',
         SUBSCRIPTION_ORGANISATION: 'Synthetic News',
         SUBSCRIPTION_REQUESTS_PER_HOUR: limit,
+        SUBSCRIPTION_CONSENT_VERSION: options.version,
+        SUBSCRIPTION_ACTIONS_PER_MINUTE: options.actionLimit,
       }),
       undefined,
       admin,
-      { db, provider },
+      { db, provider: options.delivery ?? provider },
     );
     const json = (
       method: string,
@@ -1065,6 +1076,212 @@ describe('subscriber lifecycle', () => {
         channel,
       });
     }
+  });
+
+  it('preserves manual and one-click withdrawal after unrelated misses exhaust the budget', async () => {
+    await db.query(
+      "DELETE FROM subscription_request_budgets WHERE action = 'unsubscribe'",
+    );
+    const x = fixture('100', { actionLimit: '1' });
+    const manual = 'hardening-manual@example.test';
+    const oneClick = 'hardening-one-click@example.test';
+    await x.requested(manual);
+    const first = x.links();
+    await x.requested(oneClick);
+    const second = x.links();
+
+    // A synthetic, well-formed capability unrelated to either subscriber.
+    const miss = `hns_${'A'.repeat(43)}`;
+    expect((await x.form('/unsubscribe', { token: miss })).status).toBe(200);
+    expect(
+      (
+        await x.form('/unsubscribe/one-click?token=' + miss, {
+          'List-Unsubscribe': 'One-Click',
+        })
+      ).status,
+    ).toBe(429);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(
+        (await x.form('/unsubscribe', { token: first.unsubscribe })).status,
+      ).toBe(200);
+      expect(
+        (
+          await x.form('/unsubscribe/one-click?token=' + second.unsubscribe, {
+            'List-Unsubscribe': 'One-Click',
+          })
+        ).status,
+      ).toBe(200);
+    }
+    const confirm = fixture();
+    for (const [email, token] of [
+      [manual, first.confirm],
+      [oneClick, second.confirm],
+    ] as const) {
+      expect((await confirm.form('/confirm', { token })).status).toBe(400);
+      const row = await subscribers.getByEmail(email);
+      expect(row?.data.status).toBe('unsubscribed');
+      expect(
+        (await subscribers.history(row?.id ?? '')).items.map(
+          ({ action }) => action,
+        ),
+      ).toEqual(['unsubscribed', 'requested']);
+    }
+  });
+
+  async function ageCooldown(email: string) {
+    await db.query(
+      `UPDATE subscribers SET confirmation_requested_at = now() - interval '1 hour'
+      WHERE data->>'email' = $1`,
+      [email],
+    );
+  }
+
+  it('recovers definitive failures on demand after cooldown with single-winner, bounded retries', async () => {
+    let calls = 0;
+    const x = fixture('100', {
+      delivery: {
+        async send() {
+          calls++;
+          return { status: 'definitive_failure' };
+        },
+      },
+    });
+    const email = 'hardening-definitive@example.test';
+    const initial = await x.requested(email);
+    expect(initial.status).toBe(202);
+    const duplicate = await x.requested(email);
+    expect(await duplicate.json()).toEqual(await initial.json());
+    expect(calls).toBe(1);
+
+    for (let attempts = 2; attempts <= 3; attempts++) {
+      await ageCooldown(email);
+      const responses = await Promise.all(
+        Array.from({ length: 4 }, () => x.requested(email)),
+      );
+      expect(responses.every(({ status }) => status === 202)).toBe(true);
+      expect(calls).toBe(attempts);
+    }
+    await ageCooldown(email);
+    expect((await x.requested(email)).status).toBe(202);
+    expect(calls).toBe(3);
+    const row = await subscribers.getByEmail(email);
+    const attempts = await db.query(
+      `SELECT data FROM tokens WHERE subscriber_id = $1
+      AND purpose = 'subscription_confirmation'`,
+      [row?.id ?? null],
+    );
+    expect(attempts).toEqual(
+      Array.from({ length: 3 }, () => ({
+        data: { delivery: 'definitive_failure' },
+      })),
+    );
+  });
+
+  it('holds ambiguous, accepted and in-flight attempts until their links expire', async () => {
+    let calls = 0;
+    let finish: (() => void) | undefined;
+    let entered: (() => void) | undefined;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const hold = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const x = fixture('100', {
+      delivery: {
+        async send() {
+          calls++;
+          if (calls === 1) {
+            entered?.();
+            await hold;
+            throw new Error('Synthetic uncertain provider error');
+          }
+          return { status: 'accepted', messageId: 'synthetic-accepted' };
+        },
+      },
+    });
+    const email = 'hardening-ambiguous@example.test';
+    const initial = x.requested(email);
+    await started;
+    try {
+      await ageCooldown(email);
+      expect((await x.requested(email)).status).toBe(202);
+      expect(calls).toBe(1);
+    } finally {
+      finish?.();
+    }
+    const response = await initial;
+    const duplicate = await x.requested(email);
+    expect(response.status).toBe(202);
+    expect(await duplicate.json()).toEqual(await response.json());
+    expect(calls).toBe(1);
+    const row = await subscribers.getByEmail(email);
+    const select = `SELECT data FROM tokens WHERE subscriber_id = $1 AND purpose = 'subscription_confirmation'`;
+    expect(await db.query(select, [row?.id ?? null])).toEqual([
+      { data: { delivery: 'ambiguous' } },
+    ]);
+    await db.query(
+      `UPDATE subscribers SET confirmation_delivery_expires_at = now() - interval '1 second'
+      WHERE id = $1`,
+      [row?.id ?? null],
+    );
+    expect((await x.requested(email)).status).toBe(202);
+    expect(calls).toBe(2);
+    expect(await db.query(select, [row?.id ?? null])).toContainEqual({
+      data: { delivery: 'accepted' },
+    });
+    await ageCooldown(email);
+    expect((await x.requested(email)).status).toBe(202);
+    expect(calls).toBe(2);
+  });
+
+  it('keeps server-selected consent versions through redeploy, withdrawal and resubscription', async () => {
+    const v1 = fixture('100', { version: 'notice-1' });
+    const v2 = fixture('100', { version: 'notice-2' });
+    const email = 'hardening-consent@example.test';
+    expect(
+      (
+        await v1.json('POST', '/subscribe', {
+          email,
+          consent: true,
+          consentVersion: 'client-override',
+        })
+      ).status,
+    ).toBe(400);
+    expect((await v1.requested(email)).status).toBe(202);
+    const original = v1.links();
+    expect((await subscribers.getByEmail(email))?.data.consent?.version).toBe(
+      'notice-1',
+    );
+    expect(
+      (await v2.form('/confirm', { token: original.confirm })).status,
+    ).toBe(200);
+    expect((await subscribers.getByEmail(email))?.data.consent?.version).toBe(
+      'notice-1',
+    );
+    expect(
+      (await v2.form('/unsubscribe', { token: original.unsubscribe })).status,
+    ).toBe(200);
+    await ageCooldown(email);
+    expect((await v2.requested(email)).status).toBe(202);
+    expect(
+      (await v2.form('/confirm', { token: v2.links().confirm })).status,
+    ).toBe(200);
+    const row = await subscribers.getByEmail(email);
+    expect(row?.data.consent?.version).toBe('notice-2');
+    const history = await subscribers.history(row?.id ?? '');
+    expect(
+      history.items.map(({ action, consent_version }) => [
+        action,
+        consent_version,
+      ]),
+    ).toEqual([
+      ['confirmed', 'notice-2'],
+      ['requested', 'notice-2'],
+      ['unsubscribed', 'notice-1'],
+      ['confirmed', 'notice-1'],
+      ['requested', 'notice-1'],
+    ]);
   });
 
   it('shares the request budget across instances and serialises the per-email cooldown', async () => {

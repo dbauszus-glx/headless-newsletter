@@ -152,17 +152,21 @@ export function registerSubscriberAdminRoutes(
         : null;
     return c.json({
       consent: {
+        version: typeof consent?.version === 'string' ? consent.version : null,
         requestedAt: recorded(consent?.requestedAt),
         confirmedAt: recorded(consent?.confirmedAt),
         withdrawnAt: recorded(consent?.withdrawnAt),
       },
-      items: items.map(({ id, action, channel, source, created_at }) => ({
-        id,
-        action,
-        channel,
-        source,
-        createdAt: created_at,
-      })),
+      items: items.map(
+        ({ id, action, channel, source, consent_version, created_at }) => ({
+          id,
+          action,
+          channel,
+          source,
+          consentVersion: consent_version,
+          createdAt: created_at,
+        }),
+      ),
       nextCursor,
     });
   });

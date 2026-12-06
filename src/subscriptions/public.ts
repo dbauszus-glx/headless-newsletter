@@ -2,6 +2,7 @@ import type { Context, Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
 import type { AuthEnv } from '../auth/middleware.js';
+import { defaultConsentVersion } from './config.js';
 import type { SubscriptionSettings } from './config.js';
 import { escapeHtml } from './email.js';
 import type { EmailProvider } from './email.js';
@@ -187,6 +188,8 @@ export function registerPublicSubscriptionRoutes(
           baseUrl: settings.SUBSCRIPTION_PUBLIC_BASE_URL,
           confirmationHours: settings.SUBSCRIPTION_CONFIRMATION_HOURS ?? 24,
           cooldownSeconds: settings.SUBSCRIPTION_COOLDOWN_SECONDS ?? 900,
+          consentVersion:
+            settings.SUBSCRIPTION_CONSENT_VERSION ?? defaultConsentVersion,
         },
         provider,
       );
@@ -261,6 +264,28 @@ export function registerPublicSubscriptionRoutes(
         );
   });
 
+  async function processUnsubscribe(
+    c: PublicContext,
+    value: string,
+    html = isForm(c),
+  ) {
+    if (!lifecycle)
+      return problem(
+        c,
+        'NOT_READY',
+        'Subscription service is unavailable.',
+        503,
+        html,
+      );
+    // Check and apply a valid capability before consulting the shared miss budget.
+    // The digest lookup is indexed and a replay performs no state change.
+    if (!(await lifecycle.unsubscribe(value))) {
+      const rejected = await budget(c, 'unsubscribe', html);
+      if (rejected) return rejected;
+    }
+    return result(c, unsubscribeMessage, 200, html);
+  }
+
   app.post(unsubscribePath, limited, async (c) => {
     const parsed = linkBody.safeParse(await readInput(c));
     if (!parsed.success)
@@ -270,10 +295,7 @@ export function registerPublicSubscriptionRoutes(
         'This unsubscribe link is invalid.',
         400,
       );
-    const rejected = await budget(c, 'unsubscribe');
-    if (rejected) return rejected;
-    await lifecycle?.unsubscribe(parsed.data.token);
-    return result(c, unsubscribeMessage, 200);
+    return processUnsubscribe(c, parsed.data.token);
   });
 
   app.post(oneClickPath, limited, async (c) => {
@@ -290,9 +312,6 @@ export function registerPublicSubscriptionRoutes(
         false,
       );
     }
-    const rejected = await budget(c, 'unsubscribe', false);
-    if (rejected) return rejected;
-    await lifecycle?.unsubscribe(parsed.data);
-    return result(c, unsubscribeMessage, 200, false);
+    return processUnsubscribe(c, parsed.data, false);
   });
 }

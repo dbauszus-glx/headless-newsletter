@@ -7,18 +7,24 @@ export interface TransactionalEmail {
   headers?: Record<string, string>;
 }
 
+export type DeliveryOutcome =
+  | { status: 'accepted'; messageId: string }
+  | { status: 'definitive_failure' }
+  | { status: 'ambiguous' };
+
 export interface EmailProvider {
-  send(email: TransactionalEmail): Promise<{ messageId: string }>;
+  // Report definitive failure only when the provider could not have accepted the message.
+  send(email: TransactionalEmail): Promise<DeliveryOutcome>;
 }
 
 export function createMemoryEmailProvider() {
   const messages: TransactionalEmail[] = [];
   return {
     messages,
-    async send(email: TransactionalEmail) {
+    async send(email: TransactionalEmail): Promise<DeliveryOutcome> {
       if (messages.length === 100) messages.shift();
       messages.push(email);
-      return { messageId: crypto.randomUUID() };
+      return { status: 'accepted', messageId: crypto.randomUUID() };
     },
   };
 }

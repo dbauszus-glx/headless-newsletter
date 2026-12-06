@@ -139,10 +139,11 @@ export function createSubscriberRepository(db: SqlExecutor) {
         action: string | null;
         channel: string | null;
         source: string | null;
+        consent_version: string | null;
         created_at: Date;
       }>(
         `SELECT id, data->>'action' AS action, data->>'channel' AS channel,
-                data->>'source' AS source, created_at
+                data->>'source' AS source, data->>'consentVersion' AS consent_version, created_at
          FROM subscription_events
          WHERE subscriber_id = $1 AND ($2::uuid IS NULL OR (created_at, id) < (
            SELECT created_at, id FROM subscription_events WHERE subscriber_id = $1 AND id = $2

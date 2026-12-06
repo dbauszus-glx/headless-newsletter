@@ -146,7 +146,10 @@ const publicErrors = {
   400: subscriptionResponse('Invalid request or link.', true),
   413: subscriptionResponse('Request body exceeds the configured limit.', true),
   429: {
-    ...subscriptionResponse('Request budget exhausted.', true),
+    ...subscriptionResponse(
+      'Request budget exhausted. Valid unsubscribe tokens bypass the miss budget.',
+      true,
+    ),
     headers: {
       ...jsonResponse('', {}).headers,
       'Retry-After': { schema: { type: 'integer' } },
@@ -185,6 +188,7 @@ const eventSchema = z.object({
   action: z.string().nullable(),
   channel: z.string().nullable(),
   source: z.string().nullable(),
+  consentVersion: z.string().nullable(),
   createdAt: z.iso.datetime(),
 });
 const consentDate = z.iso.datetime({ offset: true }).nullable();
@@ -377,6 +381,7 @@ export const openApi = {
             z.toJSONSchema(
               z.object({
                 consent: z.object({
+                  version: z.string().nullable(),
                   requestedAt: consentDate,
                   confirmedAt: consentDate,
                   withdrawnAt: consentDate,
