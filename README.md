@@ -129,11 +129,12 @@ SUBSCRIPTION_EMAIL_PROVIDER=mock
 SUBSCRIPTION_ORGANISATION=Example Newsletter
 SUBSCRIPTION_SENDER=news@example.test
 SUBSCRIPTION_PUBLIC_BASE_URL=http://127.0.0.1:3000
+SUBSCRIPTION_CONSENT_VERSION=v1
 ```
 
 Use `npm run test:integration` with the isolated database to exercise signup through confirmation and withdrawal. The tests read links from the in-memory provider. The local provider retains up to 100 messages in-process and exposes no inbox endpoint. Production rejects mock configuration, and signup returns `503` until a real provider is integrated. Existing confirmation and unsubscribe links need only the database.
 
-Defaults are 24 hours for confirmation expiry, 900 seconds between confirmation requests for an address, 16 KiB per request body, 100 valid signup requests per database hour and 240 confirmation or unsubscribe requests per minute per action group. See [.env.example](.env.example) for overrides. Proof of consent requires confirmation. After withdrawal, a fresh request and confirmation are required. Bounced and complained records remain suppressed.
+Defaults are 24 hours for confirmation expiry, 900 seconds between confirmation requests for an address, 16 KiB per request body, 100 valid signup requests per database hour and 240 confirmation requests or unmatched unsubscribe tokens per minute per action group. Valid unsubscribe capabilities bypass the unmatched-token budget. See [.env.example](.env.example) for overrides. Proof of consent requires confirmation. The server records `SUBSCRIPTION_CONSENT_VERSION` on each request and carries that version into confirmation, even across a deployment. The default `v1` corresponds to the example wording. For a deployed form, retain a copy of the exact wording and privacy notice under its version, increment the version when either changes, and deploy the form and API setting together. Independently versioned forms need separate deployment coordination because the server selects one active version. Older records may have no version. After withdrawal, a fresh request and confirmation are required. Bounced and complained records remain suppressed.
 
 ### Subscriber administration
 
@@ -147,7 +148,7 @@ Use a bearer credential with the exact scope listed below. Requests and response
 | `PATCH /:id/metadata` with JSON `{"metadata":{…}}`                 | `subscribers:manage` |
 | `POST /:id/unsubscribe`                                            | `subscribers:manage` |
 
-Metadata patches merge top-level keys within `data.metadata`. Each submitted metadata object is limited to 8 KiB, six nested levels, and 512 values. Existing-row signup requests cannot overwrite metadata. The database limits subscriber documents to approximately 64 KiB and reserves space for withdrawal, including for previously full documents. Use `nextCursor` as the next request's `after` value. Subscriber and event listings cap `limit` at 100.
+Metadata patches merge top-level keys within `data.metadata`. Each submitted metadata object is limited to 8 KiB, six nested levels, and 512 values. Existing-row signup requests cannot overwrite metadata. The database limits subscriber documents to approximately 64 KiB and reserves space for withdrawal and confirmation recovery, including for previously full documents. Apply migration 0006 before deploying this version. Use `nextCursor` as the next request's `after` value. Subscriber and event listings cap `limit` at 100.
 
 ## Checks and build
 

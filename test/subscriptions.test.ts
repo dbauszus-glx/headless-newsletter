@@ -106,3 +106,42 @@ describe('subscription boundary', () => {
     expect(tooLarge.status).toBe(413);
   });
 });
+
+describe('subscription hosting controls', () => {
+  it('requires HTTPS in production without disclosing configuration input', () => {
+    const url = 'http://api.example.test';
+    expect(() =>
+      readConfig({ NODE_ENV: 'production', SUBSCRIPTION_PUBLIC_BASE_URL: url }),
+    ).toThrow(/^Subscription public base URL must use HTTPS in production\.$/);
+    expect(
+      readConfig({
+        NODE_ENV: 'production',
+        SUBSCRIPTION_PUBLIC_BASE_URL: 'https://api.example.test',
+      }).subscriptions?.SUBSCRIPTION_PUBLIC_BASE_URL,
+    ).toBe('https://api.example.test');
+    expect(
+      readConfig({
+        NODE_ENV: 'development',
+        SUBSCRIPTION_PUBLIC_BASE_URL: 'http://127.0.0.1:3000',
+      }).subscriptions?.SUBSCRIPTION_PUBLIC_BASE_URL,
+    ).toBe('http://127.0.0.1:3000');
+  });
+
+  it('omits synthetic link tokens and URLs from application logs', async () => {
+    const app = createApp({ NODE_ENV: 'test' });
+    for (const path of ['/api/v1/confirm', '/api/v1/unsubscribe']) {
+      const res = await app.request(`${path}?token=${confirmation}`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get('Cache-Control')).toBe('no-store');
+      expect(res.headers.get('Referrer-Policy')).toBe('no-referrer');
+      expect(await res.text()).toContain(confirmation);
+    }
+    const logs = JSON.stringify([
+      vi.mocked(console.info).mock.calls,
+      vi.mocked(console.error).mock.calls,
+    ]);
+    expect(logs).toContain('http_request');
+    expect(logs).not.toContain(confirmation);
+    expect(logs).not.toContain('/api/v1/');
+  });
+});

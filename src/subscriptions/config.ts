@@ -7,6 +7,7 @@ const integer = (min: number, max: number) =>
     .transform(Number)
     .pipe(z.int().min(min).max(max))
     .optional();
+export const defaultConsentVersion = 'v1';
 const schema = z.object({
   SUBSCRIPTION_EMAIL_PROVIDER: z.literal('mock').optional(),
   SUBSCRIPTION_ORGANISATION: z
@@ -30,6 +31,12 @@ const schema = z.object({
         !url.password,
       );
     })
+    .optional(),
+  SUBSCRIPTION_CONSENT_VERSION: z
+    .string()
+    .min(1)
+    .max(48)
+    .regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/)
     .optional(),
   SUBSCRIPTION_CONFIRMATION_HOURS: integer(1, 168),
   SUBSCRIPTION_COOLDOWN_SECONDS: integer(60, 86400),
@@ -55,6 +62,15 @@ export function parseSubscriptionSettings(
   if (production && parsed.data.SUBSCRIPTION_EMAIL_PROVIDER) {
     return {
       error: 'Mock subscription email delivery is disabled in production.',
+    } as const;
+  }
+  if (
+    production &&
+    parsed.data.SUBSCRIPTION_PUBLIC_BASE_URL &&
+    new URL(parsed.data.SUBSCRIPTION_PUBLIC_BASE_URL).protocol !== 'https:'
+  ) {
+    return {
+      error: 'Subscription public base URL must use HTTPS in production.',
     } as const;
   }
   return {
