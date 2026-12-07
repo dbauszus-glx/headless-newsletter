@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { readSuppressionKeys } from './subscriptions/suppression.js';
 import { parseSubscriptionSettings } from './subscriptions/config.js';
 
 const postgresUrl = z.url({ protocol: /^postgres(?:ql)?$/ }).refine((value) => {
@@ -25,6 +26,7 @@ const environmentSchema = z.object({
   DATABASE_URL: optionalDatabaseUrl,
   DATABASE_URL_DIRECT: optionalDatabaseUrl,
   DATABASE_URL_MAINTENANCE: optionalDatabaseUrl,
+  DATABASE_URL_ERASURE: optionalDatabaseUrl,
   DATABASE_DRIVER: z.enum(['neon', 'postgres']).optional(),
 });
 
@@ -39,6 +41,7 @@ export class ConfigurationError extends Error {}
 export function readConfig(env: Record<string, string | undefined>): z.output<
   typeof environmentSchema
 > & {
+  suppressionKeys?: ReturnType<typeof readSuppressionKeys>;
   subscriptions?: import('./subscriptions/config.js').SubscriptionSettings;
 } {
   const result = environmentSchema.safeParse(env);
@@ -47,7 +50,8 @@ export function readConfig(env: Record<string, string | undefined>): z.output<
     if (
       invalid === 'DATABASE_URL' ||
       invalid === 'DATABASE_URL_DIRECT' ||
-      invalid === 'DATABASE_URL_MAINTENANCE'
+      invalid === 'DATABASE_URL_MAINTENANCE' ||
+      invalid === 'DATABASE_URL_ERASURE'
     ) {
       throw new ConfigurationError(
         `Invalid configuration: ${invalid} must be a PostgreSQL connection URL.`,
@@ -67,9 +71,20 @@ export function readConfig(env: Record<string, string | undefined>): z.output<
     result.data.NODE_ENV === 'production',
   );
   if (subscription.error) throw new ConfigurationError(subscription.error);
-  return subscription.settings
-    ? { ...result.data, subscriptions: subscription.settings }
-    : result.data;
+  let suppressionKeys;
+  try {
+    suppressionKeys = readSuppressionKeys(
+      env.SUPPRESSION_HMAC_KEYS,
+      env.SUPPRESSION_HMAC_ACTIVE_KEY,
+    );
+  } catch {
+    throw new ConfigurationError('Invalid suppression keyring configuration.');
+  }
+  return {
+    ...result.data,
+    ...(subscription.settings && { subscriptions: subscription.settings }),
+    ...(suppressionKeys && { suppressionKeys }),
+  };
 }
 
 export function readPort(value: string | undefined): number {

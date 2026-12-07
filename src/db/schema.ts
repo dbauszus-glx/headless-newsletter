@@ -6,6 +6,7 @@ export const requiredMigrations = [
   '0005_confirmation_delivery.sql',
   '0006_confirmation_document_reserve.sql',
   '0007_maintenance_pagination.sql',
+  '0008_subscriber_erasure.sql',
 ] as const;
 
 export const migrationNamesQuery = 'SELECT name FROM schema_migrations';

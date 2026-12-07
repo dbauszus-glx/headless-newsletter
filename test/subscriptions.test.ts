@@ -269,6 +269,8 @@ describe('subscription hosting controls', () => {
       const app = createApp(
         readConfig({
           NODE_ENV: 'test',
+          SUPPRESSION_HMAC_KEYS: JSON.stringify({ fixture: 'ab'.repeat(32) }),
+          SUPPRESSION_HMAC_ACTIVE_KEY: 'fixture',
           SUBSCRIPTION_SENDER: 'sender@example.test',
           SUBSCRIPTION_PUBLIC_BASE_URL: 'https://api.example.test',
           SUBSCRIPTION_ORGANISATION: 'Synthetic newsletter',

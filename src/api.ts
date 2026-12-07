@@ -40,12 +40,13 @@ export function createApp(
   probe ??= db?.checkSchema;
   credentials ??= db && createCredentialRepository(db);
   const subscriptionDb = subscriptionDependencies?.db ?? db;
-  const lifecycle = subscriptionDb && createLifecycle(subscriptionDb);
+  const lifecycle =
+    subscriptionDb && createLifecycle(subscriptionDb, config.suppressionKeys);
   const subscribers =
     subscriptionDb && createSubscriberRepository(subscriptionDb);
   const subscriptionSettings = config.subscriptions;
   const provider =
-    config.NODE_ENV === 'production'
+    config.NODE_ENV === 'production' || !config.suppressionKeys
       ? undefined
       : (subscriptionDependencies?.provider ??
         (subscriptionSettings?.SUBSCRIPTION_EMAIL_PROVIDER === 'mock'

@@ -60,6 +60,7 @@ function page<T extends { id: string }>(rows: T[], limit: number) {
 
 export function createSubscriberRepository(db: SqlExecutor) {
   return {
+    // Internal fixture/import building block. Public signup uses the suppression-aware lifecycle.
     async create(input: unknown) {
       const data = validated(subscriberSchema, input);
       const [row] = await db.query<Subscriber>(
@@ -72,7 +73,7 @@ export function createSubscriberRepository(db: SqlExecutor) {
 
     async getById(id: string) {
       const [row] = await db.query<Subscriber>(
-        'SELECT * FROM subscribers WHERE id = $1',
+        `SELECT * FROM subscribers WHERE id = $1 AND data->>'status' <> 'erased'`,
         [validated(z.uuid(), id)],
       );
       return row ?? null;
@@ -80,7 +81,7 @@ export function createSubscriberRepository(db: SqlExecutor) {
 
     async getByEmail(email: string) {
       const [row] = await db.query<Subscriber>(
-        `SELECT * FROM subscribers WHERE lower((data->>'email') COLLATE "C") = $1`,
+        `SELECT * FROM subscribers WHERE erased_at IS NULL AND lower((data->>'email') COLLATE "C") = $1`,
         [validated(subscriberEmail, email)],
       );
       return row ?? null;
@@ -90,7 +91,7 @@ export function createSubscriberRepository(db: SqlExecutor) {
       const options = validated(searchSchema, input);
       const rows = await db.query<Subscriber>(
         `SELECT * FROM subscribers
-         WHERE ($1::uuid IS NULL OR id > $1)
+         WHERE data->>'status' <> 'erased' AND ($1::uuid IS NULL OR id > $1)
            AND ($2::text IS NULL OR data->>'status' = $2)
            AND ($3::text IS NULL OR starts_with(lower((data->>'email') COLLATE "C"), $3))
          ORDER BY id LIMIT $4`,
@@ -114,7 +115,7 @@ export function createSubscriberRepository(db: SqlExecutor) {
            UPDATE subscribers
            SET data = jsonb_set(data, '{metadata}', COALESCE(data->'metadata', '{}'::jsonb) || $2::jsonb),
                updated_at = clock_timestamp()
-           WHERE id = $1 RETURNING *
+           WHERE id = $1 AND data->>'status' <> 'erased' RETURNING *
          ), logged AS (
            INSERT INTO audit_events (data)
            SELECT jsonb_build_object('action', 'subscribers.updateMetadata', 'outcome', 'allowed',
@@ -157,7 +158,7 @@ export function createSubscriberRepository(db: SqlExecutor) {
     async statistics() {
       const rows = await db.query<{ status: Status; count: string }>(
         `SELECT data->>'status' AS status, count(*)::text AS count
-         FROM subscribers GROUP BY 1`,
+         FROM subscribers WHERE data->>'status' <> 'erased' GROUP BY 1`,
       );
       const counts: Record<Status, number> = {
         pending: 0,

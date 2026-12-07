@@ -19,5 +19,5 @@ Each milestone should be reviewable and verifiable before the next depends on it
 - Choose the Vercel plan, region and effective runtime limits before distribution. Set a rollout time target and batch budget against measured latency.
 - Choose the SES region, sender domain, production quota targets and who can resolve ambiguous attempts.
 - Decide who can approve production campaigns, which GitHub environment protections to use and where to keep the approval record.
-- Validate the current trim-and-lowercase email policy against migration data. Agree on acceptable Mailchimp consent evidence and retention periods, including the minimum suppression record to retain after deletion.
+- Validate the current trim-and-lowercase email policy against migration data. Agree on acceptable Mailchimp consent evidence. Pending signups are pseudonymised after 30 days and an ended confirmation window. Suppression fingerprints survive erasure. The review and erasure exceptions for those fingerprints, and the lawful basis and retention period for append-only audit events, remain open.
 - Confirm local stdio MCP for the first release and which remote clients and OAuth issuer, if any, the project should support.

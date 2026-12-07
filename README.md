@@ -135,7 +135,7 @@ SUBSCRIPTION_PUBLIC_BASE_URL=http://127.0.0.1:3000
 SUBSCRIPTION_CONSENT_VERSION=v1
 ```
 
-Use `npm run test:integration` with the isolated database to exercise signup through confirmation and withdrawal. The tests read links from the in-memory provider. The local provider retains up to 100 messages in-process and exposes no inbox endpoint. Production rejects mock configuration, and signup returns `503` until a real provider is integrated. Existing confirmation and unsubscribe links need only the database.
+Set `SUPPRESSION_HMAC_KEYS` and `SUPPRESSION_HMAC_ACTIVE_KEY` in the local environment before exercising signup. See [key management](SECURITY.md#suppression-key-lifecycle). Use `npm run test:integration` with the isolated database to exercise signup through confirmation and withdrawal. The tests read links from the in-memory provider. The local provider retains up to 100 messages in-process and exposes no inbox endpoint. Production rejects mock configuration, and signup returns `503` until a real provider is integrated. Existing confirmation and unsubscribe links need only the database.
 
 Defaults are 24 hours for confirmation expiry, 900 seconds between confirmation requests for an address, 16 KiB per request body, 100 valid signup requests per database hour and 240 confirmation requests or unmatched unsubscribe tokens per minute per action group. Valid unsubscribe capabilities bypass the unmatched-token budget. See [.env.example](.env.example) for overrides. Proof of consent requires confirmation. The server records `SUBSCRIPTION_CONSENT_VERSION` on each request and carries that version into confirmation, even across a deployment. The default `v1` corresponds to the example wording. For a deployed form, retain a copy of the exact wording and privacy notice under its version, increment the version when either changes, and deploy the form and API setting together. Independently versioned forms need separate deployment coordination because the server selects one active version. Older records may have no version. After withdrawal, a fresh request and confirmation are required. Bounced and complained records remain suppressed.
 
@@ -151,7 +151,7 @@ Use a bearer credential with the exact scope listed below. Requests and response
 | `PATCH /:id/metadata` with JSON `{"metadata":{…}}`                 | `subscribers:manage` |
 | `POST /:id/unsubscribe`                                            | `subscribers:manage` |
 
-Metadata patches merge top-level keys within `data.metadata`. Each submitted metadata object is limited to 8 KiB, six nested levels, and 512 values. Existing-row signup requests cannot overwrite metadata. The database limits subscriber documents to approximately 64 KiB and reserves space for withdrawal and confirmation recovery, including for previously full documents. Apply migration 0006 before deploying this version. Use `nextCursor` as the next request's `after` value. Subscriber and event listings cap `limit` at 100.
+Metadata patches merge top-level keys within `data.metadata`. Each submitted metadata object is limited to 8 KiB, six nested levels, and 512 values. Existing-row signup requests cannot overwrite metadata. The database limits subscriber documents to approximately 64 KiB and reserves space for withdrawal and confirmation recovery, including for previously full documents. Apply migration 0008 before deploying this version. Use `nextCursor` as the next request's `after` value. Subscriber and event listings cap `limit` at 100.
 
 ## Database maintenance
 
@@ -159,14 +159,28 @@ Run from a trusted operator shell with `DATABASE_URL_MAINTENANCE` set for the in
 
 ```sh
 npm --silent run db:maintenance -- expired-tokens --limit 500 --grace-days 7
-npm --silent run db:maintenance -- pending-report --limit 500 --retention-days 90
+npm --silent run db:maintenance -- pending-report --limit 500
 ```
 
 Each invocation processes one batch of at most 1,000 rows (default 500). Expired-token cleanup deletes only tokens past the grace period, skips rows locked by concurrent work, and prints one JSON count. An aggregate audit event with the deleted count, outcome and a per-run request ID commits with each batch. Repeat as needed. An empty batch can also mean eligible rows are currently locked.
 
-The pending report counts up to its limit and makes no changes. Its 90-day default is a reporting threshold measured since the latest signup or confirmation expiry, with a check for any live confirmation token. A count equal to the limit means there may be more candidates. Subscriber erasure and retention policy decisions remain in [#16](https://github.com/dbauszus-glx/headless-newsletter/issues/16).
+The pending report counts candidates up to its limit. It defaults to 30 days from the latest signup request (or record creation) and excludes records with an unexpired confirmation window. A count equal to the limit means more candidates may exist.
 
-For a future scheduled workflow, inject a dedicated direct connection through a protected GitHub environment, use `npm ci`, and run one bounded batch per invocation. Grant schema usage, token read/delete, `UPDATE (id)` on tokens for row locking, and audit insert for cleanup. The report requires token and subscriber read access. A scheduler is not installed. See [retention guidance](SECURITY.md#subscription-capabilities-and-retention).
+### Subscriber erasure
+
+Use a separately authorised direct connection in `DATABASE_URL_ERASURE`. Neither the normal maintenance URL nor the migration URL is used as a fallback. Apply migration `0008` first.
+
+```sh
+npm --silent run db:maintenance -- pending-report --limit 100
+npm --silent run db:maintenance -- erase-pending --limit 100
+npm --silent run db:maintenance -- erase-subscriber --id '<verified-subscriber-uuid>' --confirm
+```
+
+The pending command fixes the policy at 30 days and processes at most 1,000 rows per run. It skips locked rows and records an aggregate audit result. For individual erasure, verify the data subject and approved request through the operator's private process, confirm the target database and subscriber UUID, then run the explicit command. Keep case details out of command output and application logs. The command prints only an erased count. An already erased or ineligible subscriber returns zero.
+
+Erasure removes the email, metadata, preferences and tokens from the live database. It keeps the opaque subscriber ID, minimal consent timestamps and version, and append-only history. Erased IDs never re-enter recipient selection. An unsuppressed address may start a fresh opt-in under a new ID. Bounced and complained addresses remain blocked after erasure by a keyed fingerprint.
+
+For a future scheduled workflow, use a dedicated environment and one bounded batch per invocation. Keep the erasure URL separate from the expired-token cleanup and report role. A scheduler is not installed. See [operator privileges and retention](SECURITY.md#subscription-capabilities-and-retention).
 
 ## Checks and build
 
