@@ -18,9 +18,14 @@ import { runMigrations } from '../src/db/migrations.js';
 import { createSubscriberRepository } from '../src/db/subscribers.js';
 
 import { createMemoryEmailProvider } from '../src/subscriptions/email.js';
+import { readSuppressionKeys } from '../src/subscriptions/suppression.js';
+import { eraseAbandonedPending, eraseSubscriber } from '../src/db/erasure.js';
 import { createLifecycle } from '../src/subscriptions/lifecycle.js';
 
 import type { EmailProvider } from '../src/subscriptions/email.js';
+
+const syntheticKeyring = JSON.stringify({ 'test-key': 'ab'.repeat(32) });
+const syntheticKeys = readSuppressionKeys(syntheticKeyring, 'test-key');
 
 function databaseTarget(url: string | undefined) {
   const parsed = url ? URL.parse(url) : null;
@@ -44,6 +49,7 @@ if (
     process.env.DATABASE_URL,
     process.env.DATABASE_URL_DIRECT,
     process.env.DATABASE_URL_MAINTENANCE,
+    process.env.DATABASE_URL_ERASURE,
   ].some((url) => databaseTarget(url) === databaseTarget(testUrl)) ||
   process.env.NODE_ENV === 'production'
 ) {
@@ -115,6 +121,72 @@ describe('PostgreSQL foundation', () => {
     );
   });
 
+  it('requires the new signup conflict target after the 0008 index cutover', async () => {
+    const legacySchema = `test_${randomUUID().replaceAll('-', '')}`;
+    await admin.query(`CREATE SCHEMA "${legacySchema}"`);
+    const legacy = createPostgresDatabase({
+      connectionString: testUrl,
+      options: `-c search_path=${legacySchema}`,
+    });
+    try {
+      for (const name of migrationNames.filter(
+        (name) => name.slice(0, 4) < '0008',
+      )) {
+        await legacy.query(await readFile(new URL(name, directory), 'utf8'));
+      }
+      // The previous application inferred a unique index with no predicate.
+      const legacySignup = (email: string) =>
+        legacy.query(
+          `INSERT INTO subscribers (data)
+         VALUES (jsonb_build_object('email', $1::text, 'status', 'pending'))
+         ON CONFLICT (lower((data->>'email') COLLATE "C")) DO UPDATE SET data = EXCLUDED.data
+         RETURNING id`,
+          [email],
+        );
+      const existingEmail = 'compat-existing@example.test';
+      const existing = await legacySignup(existingEmail);
+      expect(existing).toHaveLength(1);
+      expect(await legacySignup(existingEmail)).toEqual(existing);
+
+      await legacy.query(
+        await readFile(
+          new URL('0008_subscriber_erasure.sql', directory),
+          'utf8',
+        ),
+      );
+      await expect(legacySignup(existingEmail)).rejects.toMatchObject({
+        code: '42P10',
+      });
+      await expect(
+        legacySignup('compat-new@example.test'),
+      ).rejects.toMatchObject({ code: '42P10' });
+
+      const provider = createMemoryEmailProvider();
+      await createLifecycle(legacy, syntheticKeys).requestSubscription(
+        { email: existingEmail, consent: true },
+        {
+          organisation: 'Synthetic News',
+          sender: 'news@example.test',
+          baseUrl: 'https://api.example.test',
+          confirmationHours: 24,
+          cooldownSeconds: 900,
+          consentVersion: 'v1',
+        },
+        provider,
+      );
+      expect(provider.messages).toHaveLength(1);
+      expect(
+        await legacy.query(
+          "SELECT id FROM subscribers WHERE data->>'email' = $1",
+          [existingEmail],
+        ),
+      ).toEqual(existing);
+    } finally {
+      await legacy.close();
+      await admin.query(`DROP SCHEMA "${legacySchema}" CASCADE`);
+    }
+  });
+
   it('migrates full existing documents and allows withdrawal without losing data', async () => {
     const legacySchema = `test_${randomUUID().replaceAll('-', '')}`;
     await admin.query(`CREATE SCHEMA "${legacySchema}"`);
@@ -149,8 +221,13 @@ describe('PostgreSQL foundation', () => {
           'utf8',
         ),
       );
+      for (const name of migrationNames.filter(
+        (name) => name.slice(0, 4) > '0004',
+      )) {
+        await legacy.query(await readFile(new URL(name, directory), 'utf8'));
+      }
       const repository = createSubscriberRepository(legacy);
-      const lifecycle = createLifecycle(legacy);
+      const lifecycle = createLifecycle(legacy, syntheticKeys);
       for (const status of ['pending', 'subscribed', 'complained']) {
         const row = await repository.getByEmail(
           `legacy-${status}@example.test`,
@@ -215,8 +292,13 @@ describe('PostgreSQL foundation', () => {
           'utf8',
         ),
       );
+      for (const name of migrationNames.filter(
+        (name) => name.slice(0, 4) > '0006',
+      )) {
+        await legacy.query(await readFile(new URL(name, directory), 'utf8'));
+      }
       const repository = createSubscriberRepository(legacy);
-      const lifecycle = createLifecycle(legacy);
+      const lifecycle = createLifecycle(legacy, syntheticKeys);
       const provider = createMemoryEmailProvider();
       for (const kind of ['missing', 'versioned']) {
         const email = `legacy-retry-${kind}@example.test`;
@@ -846,6 +928,8 @@ describe('subscriber lifecycle', () => {
       version?: string;
       actionLimit?: string;
       database?: SqlExecutor;
+      keyring?: string;
+      activeKey?: string;
     } = {},
   ) {
     const provider = createMemoryEmailProvider();
@@ -855,6 +939,8 @@ describe('subscriber lifecycle', () => {
       readConfig({
         NODE_ENV: 'test',
         SUBSCRIPTION_PUBLIC_BASE_URL: 'https://api.example.test',
+        SUPPRESSION_HMAC_KEYS: options.keyring ?? syntheticKeyring,
+        SUPPRESSION_HMAC_ACTIVE_KEY: options.activeKey ?? 'test-key',
         SUBSCRIPTION_SENDER: 'news@example.test',
         SUBSCRIPTION_ORGANISATION: 'Synthetic News',
         SUBSCRIPTION_REQUESTS_PER_HOUR: limit,
@@ -1635,6 +1721,252 @@ describe('subscriber lifecycle', () => {
     );
     expect(JSON.stringify(events)).not.toContain(row.data.email);
   });
+  it('pseudonymises only eligible pending records in bounded batches while a live confirmation completes', async () => {
+    const x = fixture();
+    const old = await Promise.all(
+      ['one', 'two'].map((name) =>
+        subscribers.create({
+          email: `erasure-old-${name}@example.test`,
+          status: 'pending',
+          consent: {
+            requestedAt: '2026-01-01T00:00:00Z',
+            extra: 'remove-private-consent',
+          },
+          metadata: { note: 'remove-private-metadata' },
+          preferences: { tag: 'remove-private-preference' },
+        }),
+      ),
+    );
+    for (const row of old) {
+      await db.query(
+        "UPDATE subscribers SET created_at = now() - interval '31 days' WHERE id = $1",
+        [row.id],
+      );
+    }
+    const recent = await subscribers.create({
+      email: 'erasure-recent@example.test',
+      status: 'pending',
+    });
+    await db.query(
+      "UPDATE subscribers SET created_at = now() - interval '29 days' WHERE id = $1",
+      [recent.id],
+    );
+    await x.requested('erasure-live@example.test');
+    const live = await subscribers.getByEmail('erasure-live@example.test');
+    await db.query(
+      `UPDATE subscribers SET created_at = now() - interval '40 days',
+      confirmation_requested_at = now() - interval '40 days',
+      confirmation_delivery_expires_at = now() - interval '1 day' WHERE id = $1`,
+      [live?.id ?? null],
+    );
+
+    const firstRequest = randomUUID();
+    const [first, confirmed] = await Promise.all([
+      eraseAbandonedPending(db, 1, firstRequest),
+      x.form('/confirm', { token: x.links().confirm }),
+    ]);
+    expect(first).toEqual({ erased: 1 });
+    expect(confirmed.status).toBe(200);
+    expect(await eraseAbandonedPending(db, 1, randomUUID())).toEqual({
+      erased: 1,
+    });
+    expect(await eraseAbandonedPending(db, 1, randomUUID())).toEqual({
+      erased: 0,
+    });
+    expect((await subscribers.getById(recent.id))?.data.status).toBe('pending');
+    expect(
+      (await subscribers.getByEmail('erasure-live@example.test'))?.data.status,
+    ).toBe('subscribed');
+
+    for (const row of old) {
+      expect(await subscribers.getByEmail(row.data.email)).toBeNull();
+      const [record] = await db.query(
+        'SELECT data, erased_at FROM subscribers WHERE id = $1',
+        [row.id],
+      );
+      expect(record).toEqual({
+        data: {
+          status: 'erased',
+          consent: { requestedAt: '2026-01-01T00:00:00Z' },
+        },
+        erased_at: expect.any(Date),
+      });
+      expect(
+        (await subscribers.history(row.id)).items.map(({ action }) => action),
+      ).toEqual(['erased']);
+      expect(
+        await subscribers.updateMetadata(row.id, { override: true }),
+      ).toBeNull();
+    }
+    expect(
+      await db.query(
+        "SELECT data FROM audit_events WHERE data->>'requestId' = $1",
+        [firstRequest],
+      ),
+    ).toEqual([
+      {
+        data: {
+          action: 'maintenance.erasePending',
+          outcome: 'allowed',
+          credentialId: null,
+          requestId: firstRequest,
+          resourceId: null,
+          erased: 1,
+        },
+      },
+    ]);
+  });
+
+  it('erases a confirmed record via the operator operation and permanently excludes its ID', async () => {
+    const x = fixture();
+    const email = 'erasure-confirmed@example.test';
+    await x.requested(email);
+    const links = x.links();
+    expect((await x.form('/confirm', { token: links.confirm })).status).toBe(
+      200,
+    );
+    const row = await subscribers.getByEmail(email);
+    if (!row) throw new Error('Missing synthetic subscriber.');
+    const path = `${base}/subscribers/${row.id}/erase`;
+    expect((await x.app.request(path, { method: 'POST' })).status).toBe(401);
+    expect(
+      (
+        await x.app.request(path, {
+          method: 'POST',
+          headers: await issue(['subscribers:manage']),
+        })
+      ).status,
+    ).toBe(404);
+    const confirmedAt = '2026-01-01T00:00:00.123456789Z';
+    await db.query(
+      `UPDATE subscribers SET data = jsonb_set(data, '{consent,confirmedAt}', to_jsonb($2::text))
+       WHERE id = $1`,
+      [row.id, confirmedAt],
+    );
+    const requestId = randomUUID();
+    expect(await eraseSubscriber(db, row.id, requestId)).toEqual({ erased: 1 });
+    expect(await eraseSubscriber(db, row.id, randomUUID())).toEqual({
+      erased: 0,
+    });
+    expect(await subscribers.getById(row.id)).toBeNull();
+    expect(await subscribers.getByEmail(email)).toBeNull();
+    expect(
+      await db.query('SELECT id FROM tokens WHERE subscriber_id = $1', [
+        row.id,
+      ]),
+    ).toEqual([]);
+    const [stored] = await db.query(
+      'SELECT data FROM subscribers WHERE id = $1',
+      [row.id],
+    );
+    expect(stored).toEqual({
+      data: {
+        status: 'erased',
+        consent: {
+          requestedAt: row.data.consent?.requestedAt,
+          confirmedAt,
+          version: 'v1',
+        },
+      },
+    });
+    await expect(
+      db.query(
+        'UPDATE subscribers SET erased_at = NULL, data = $2::jsonb WHERE id = $1',
+        [row.id, JSON.stringify(row.data)],
+      ),
+    ).rejects.toMatchObject({ code: '55000' });
+    expect(
+      (await subscribers.eligibleRecipients({ limit: 100 })).items.map(
+        ({ id }) => id,
+      ),
+    ).not.toContain(row.id);
+    expect(
+      (await subscribers.history(row.id)).items.map(({ action }) => action),
+    ).toEqual(['erased', 'confirmed', 'requested']);
+    expect(
+      await db.query(
+        "SELECT data FROM audit_events WHERE data->>'requestId' = $1",
+        [requestId],
+      ),
+    ).toEqual([
+      {
+        data: {
+          action: 'maintenance.eraseSubscriber',
+          outcome: 'allowed',
+          credentialId: null,
+          requestId,
+          resourceId: row.id,
+        },
+      },
+    ]);
+    expect((await x.requested(email)).status).toBe(202);
+    expect((await subscribers.getByEmail(email))?.id).not.toBe(row.id);
+  });
+
+  it('keeps erased bounces and complaints suppressed across concurrent signup and key rotation', async () => {
+    const x = fixture();
+    const cases = await Promise.all(
+      (['bounced', 'complained'] as const).map((status) =>
+        subscribers.create({ email: `erasure-${status}@example.test`, status }),
+      ),
+    );
+    for (const row of cases) {
+      await expect(eraseSubscriber(db, row.id, randomUUID())).rejects.toThrow(
+        'Suppression keys are unavailable',
+      );
+      expect((await subscribers.getById(row.id))?.data.status).toBe(
+        row.data.status,
+      );
+      const [erasure, retry] = await Promise.all([
+        eraseSubscriber(db, row.id, randomUUID(), syntheticKeys),
+        x.requested(row.data.email),
+      ]);
+      expect(erasure).toEqual({ erased: 1 });
+      expect(retry.status).toBe(202);
+      expect(await subscribers.getByEmail(row.data.email)).toBeNull();
+    }
+    const fingerprints = await db.query(
+      "SELECT key_id, encode(fingerprint, 'hex') AS digest FROM suppression_fingerprints",
+    );
+    expect(fingerprints).toHaveLength(2);
+    expect(x.provider.messages).toHaveLength(0);
+    for (const row of cases) {
+      expect(fingerprints).toContainEqual({
+        key_id: 'test-key',
+        digest: syntheticKeys?.proofs(row.data.email)['test-key']?.fingerprint,
+      });
+      expect(JSON.stringify(fingerprints)).not.toContain(row.data.email);
+    }
+
+    const rotated = fixture('100', {
+      keyring: JSON.stringify({
+        'test-key': 'ab'.repeat(32),
+        'next-key': 'cd'.repeat(32),
+      }),
+      activeKey: 'next-key',
+    });
+    const missingOld = fixture('100', {
+      keyring: JSON.stringify({ 'next-key': 'cd'.repeat(32) }),
+      activeKey: 'next-key',
+    });
+    const wrongOld = fixture('100', {
+      keyring: JSON.stringify({ 'test-key': 'ef'.repeat(32) }),
+    });
+    for (const row of cases) {
+      expect(
+        (await rotated.requested(row.data.email.toUpperCase())).status,
+      ).toBe(202);
+      expect((await missingOld.requested(row.data.email)).status).toBe(202);
+      expect((await wrongOld.requested(row.data.email)).status).toBe(202);
+      expect(await subscribers.getByEmail(row.data.email)).toBeNull();
+    }
+    expect(rotated.provider.messages).toHaveLength(0);
+    expect(missingOld.provider.messages).toHaveLength(0);
+    expect(wrongOld.provider.messages).toHaveLength(0);
+    await rotated.requested('erasure-unsuppressed@example.test');
+    expect(rotated.provider.messages).toHaveLength(1);
+  });
+
   it('bounds cleanup, respects grace, and preserves live tokens and subscriber history', async () => {
     const x = fixture();
     const abandoned = 'retention-fresh-signup@example.test';

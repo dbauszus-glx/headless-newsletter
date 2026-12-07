@@ -10,6 +10,12 @@ const options = z.discriminatedUnion('command', [
     limit,
     'grace-days': number(1, 3650).optional(),
   }),
+  z.strictObject({ command: z.literal('erase-pending'), limit }),
+  z.strictObject({
+    command: z.literal('erase-subscriber'),
+    id: z.uuid(),
+    confirm: z.literal(true),
+  }),
   z.strictObject({
     command: z.literal('pending-report'),
     limit,
@@ -21,7 +27,9 @@ export type MaintenanceCommand = z.output<typeof options>;
 
 export const maintenanceUsage =
   'Usage: npm run db:maintenance -- expired-tokens [--limit N] [--grace-days N]\n' +
-  '       npm run db:maintenance -- pending-report [--limit N] [--retention-days N]';
+  '       npm run db:maintenance -- pending-report [--limit N] [--retention-days N]\n' +
+  '       npm run db:maintenance -- erase-pending [--limit N]\n' +
+  '       npm run db:maintenance -- erase-subscriber --id UUID --confirm';
 
 export function parseMaintenanceCommand(
   args: string[],
@@ -31,6 +39,8 @@ export function parseMaintenanceCommand(
       args,
       allowPositionals: true,
       options: {
+        id: { type: 'string', multiple: true },
+        confirm: { type: 'boolean', multiple: true },
         limit: { type: 'string', multiple: true },
         'grace-days': { type: 'string', multiple: true },
         'retention-days': { type: 'string', multiple: true },

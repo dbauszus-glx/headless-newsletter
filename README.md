@@ -45,7 +45,7 @@ Open the existing `headless-newsletter` Neon project and select its development 
 | `DATABASE_URL_MAINTENANCE` | Direct URL for `db:maintenance` only. Use a dedicated least-privileged maintenance role.                                                                              |
 | `TEST_DATABASE_URL`        | Direct connection to a separate, disposable database for integration tests. Set it only in the test shell or ignored `.env.test.local`.                               |
 
-After merging, run the following from the repository root. Use the existing `.env.local` if you already have one. Set `DATABASE_URL` and `DATABASE_URL_DIRECT` there before running the database commands.
+For an isolated development database without running signup traffic, run the following from the repository root. For an upgrade of a shared deployment to migration 0008, use the [controlled cutover](#migration-0008-controlled-cutover). Use the existing `.env.local` if you already have one. Set `DATABASE_URL` and `DATABASE_URL_DIRECT` there before running the database commands.
 
 ```sh
 npm ci
@@ -59,6 +59,18 @@ npm run db:status
 The default application driver is `neon` (HTTP). Set `DATABASE_DRIVER=postgres` to use ordinary PostgreSQL over TCP. The migration commands always use PostgreSQL over TCP with `DATABASE_URL_DIRECT`. Process environment settings take precedence over the local files. See [database privileges and recovery](SECURITY.md#database-privileges-and-recovery).
 
 Migrations run only on explicit invocation. Applied migration files are immutable. Add a new version for schema changes and update the runtime manifest in `src/db/schema.ts`. Readiness checks that the database is reachable and that its history records every migration required by the running build. Missing or unreadable history returns a generic `503`. Readiness allows later migrations and does not check checksums or schema drift. Use `npm run db:status` for checksum verification.
+
+### Migration 0008 controlled cutover
+
+Use a short signup maintenance window when upgrading an existing deployment. Migration `0008` replaces the full email uniqueness index with a partial index excluding erased records. The previous application’s `ON CONFLICT` target cannot use that index and fails with PostgreSQL `42P10` for both new and existing addresses. The failure happens during deferred work, so a client can receive the generic `202` even though no signup was reserved. The new application requires the `0008` schema.
+
+1. Rehearse the migration and signup flow on an isolated database using mock mail and synthetic addresses. Prepare the existing deployment’s maintenance controls and review the recovery point before starting.
+2. Pause signup at every entry point that shares the target database, including aliases and reachable preview URLs. Return a temporary failure such as `503` during the pause. Drain already accepted signup work on the old deployment, including deferred Vercel `waitUntil` tasks. Keep erasure commands disabled.
+3. From the new release checkout, use the intended migration-role `DATABASE_URL_DIRECT` to run `npm run db:status`, `npm run db:migrate`, and `npm run db:status`. Confirm `0008_subscriber_erasure.sql` is applied.
+4. Configure the runtime and operator [database privileges](SECURITY.md#erasure-privileges-and-evidence). Verify the runtime role can read migration history and suppression tables and execute the signup identity check with read committed isolation. Set `SUPPRESSION_HMAC_KEYS` and `SUPPRESSION_HMAC_ACTIVE_KEY` through the environment’s secret manager before enabling signup. Prepare the separate `DATABASE_URL_ERASURE` connection for authorised operators.
+5. Deploy the new release to every signup entry point. Verify `/api/v1/ready` returns `200` on the intended deployment. Readiness checks schema history. Confirm the runtime grants and key configuration separately and verify a durable signup reservation in the isolated rehearsal. Reopen signup only after the new version handles all signup traffic. Retire old subscriber runtimes before invoking erasure.
+
+Keeping the full index alongside the partial index restores legacy SQL inference. That bridge still requires a staged rollout with erasure disabled until all old signup runtimes are retired, because the old code does not check suppression fingerprints. The full index would also include erasure tombstones if erasure started before that index was removed. This release uses a single coordinated cutover. If validation fails after applying `0008`, keep signup paused while correcting the new release or following the database recovery procedure. Routing signup back to the old application alone cannot restore it.
 
 ## Bootstrap and test API credentials
 
@@ -135,7 +147,7 @@ SUBSCRIPTION_PUBLIC_BASE_URL=http://127.0.0.1:3000
 SUBSCRIPTION_CONSENT_VERSION=v1
 ```
 
-Use `npm run test:integration` with the isolated database to exercise signup through confirmation and withdrawal. The tests read links from the in-memory provider. The local provider retains up to 100 messages in-process and exposes no inbox endpoint. Production rejects mock configuration, and signup returns `503` until a real provider is integrated. Existing confirmation and unsubscribe links need only the database.
+Set `SUPPRESSION_HMAC_KEYS` and `SUPPRESSION_HMAC_ACTIVE_KEY` in the local environment before exercising signup. See [key management](SECURITY.md#suppression-key-lifecycle). Use `npm run test:integration` with the isolated database to exercise signup through confirmation and withdrawal. The tests read links from the in-memory provider. The local provider retains up to 100 messages in-process and exposes no inbox endpoint. Production rejects mock configuration, and signup returns `503` until a real provider is integrated. Existing confirmation and unsubscribe links need only the database.
 
 Defaults are 24 hours for confirmation expiry, 900 seconds between confirmation requests for an address, 16 KiB per request body, 100 valid signup requests per database hour and 240 confirmation requests or unmatched unsubscribe tokens per minute per action group. Valid unsubscribe capabilities bypass the unmatched-token budget. See [.env.example](.env.example) for overrides. Proof of consent requires confirmation. The server records `SUBSCRIPTION_CONSENT_VERSION` on each request and carries that version into confirmation, even across a deployment. The default `v1` corresponds to the example wording. For a deployed form, retain a copy of the exact wording and privacy notice under its version, increment the version when either changes, and deploy the form and API setting together. Independently versioned forms need separate deployment coordination because the server selects one active version. Older records may have no version. After withdrawal, a fresh request and confirmation are required. Bounced and complained records remain suppressed.
 
@@ -151,7 +163,7 @@ Use a bearer credential with the exact scope listed below. Requests and response
 | `PATCH /:id/metadata` with JSON `{"metadata":{…}}`                 | `subscribers:manage` |
 | `POST /:id/unsubscribe`                                            | `subscribers:manage` |
 
-Metadata patches merge top-level keys within `data.metadata`. Each submitted metadata object is limited to 8 KiB, six nested levels, and 512 values. Existing-row signup requests cannot overwrite metadata. The database limits subscriber documents to approximately 64 KiB and reserves space for withdrawal and confirmation recovery, including for previously full documents. Apply migration 0006 before deploying this version. Use `nextCursor` as the next request's `after` value. Subscriber and event listings cap `limit` at 100.
+Metadata patches merge top-level keys within `data.metadata`. Each submitted metadata object is limited to 8 KiB, six nested levels, and 512 values. Existing-row signup requests cannot overwrite metadata. The database limits subscriber documents to approximately 64 KiB and reserves space for withdrawal and confirmation recovery, including for previously full documents. Follow the [migration 0008 cutover](#migration-0008-controlled-cutover) for a running deployment. Use `nextCursor` as the next request's `after` value. Subscriber and event listings cap `limit` at 100.
 
 ## Database maintenance
 
@@ -159,14 +171,28 @@ Run from a trusted operator shell with `DATABASE_URL_MAINTENANCE` set for the in
 
 ```sh
 npm --silent run db:maintenance -- expired-tokens --limit 500 --grace-days 7
-npm --silent run db:maintenance -- pending-report --limit 500 --retention-days 90
+npm --silent run db:maintenance -- pending-report --limit 500
 ```
 
 Each invocation processes one batch of at most 1,000 rows (default 500). Expired-token cleanup deletes only tokens past the grace period, skips rows locked by concurrent work, and prints one JSON count. An aggregate audit event with the deleted count, outcome and a per-run request ID commits with each batch. Repeat as needed. An empty batch can also mean eligible rows are currently locked.
 
-The pending report counts up to its limit and makes no changes. Its 90-day default is a reporting threshold measured since the latest signup or confirmation expiry, with a check for any live confirmation token. A count equal to the limit means there may be more candidates. Subscriber erasure and retention policy decisions remain in [#16](https://github.com/dbauszus-glx/headless-newsletter/issues/16).
+The pending report counts candidates up to its limit. It defaults to 30 days from the latest signup request (or record creation) and excludes records with an unexpired confirmation window. A count equal to the limit means more candidates may exist.
 
-For a future scheduled workflow, inject a dedicated direct connection through a protected GitHub environment, use `npm ci`, and run one bounded batch per invocation. Grant schema usage, token read/delete, `UPDATE (id)` on tokens for row locking, and audit insert for cleanup. The report requires token and subscriber read access. A scheduler is not installed. See [retention guidance](SECURITY.md#subscription-capabilities-and-retention).
+### Subscriber erasure
+
+Use a separately authorised direct connection in `DATABASE_URL_ERASURE`. Neither the normal maintenance URL nor the migration URL is used as a fallback. Apply migration `0008` first.
+
+```sh
+npm --silent run db:maintenance -- pending-report --limit 100
+npm --silent run db:maintenance -- erase-pending --limit 100
+npm --silent run db:maintenance -- erase-subscriber --id '<verified-subscriber-uuid>' --confirm
+```
+
+A pending record becomes eligible after 30 days and an expired confirmation window. Erasure remains operator-triggered until a scheduler is configured. Each run processes at most 1,000 rows. It skips locked rows and records an aggregate audit result. For individual erasure, verify the data subject and approved request through the operator's private process, confirm the target database and subscriber UUID, then run the explicit command. Keep case details out of command output and application logs. The command prints only an erased count. An already erased or ineligible subscriber returns zero.
+
+Erasure removes the email, metadata, preferences and tokens from the live database. It keeps the opaque subscriber ID, minimal consent timestamps and version, and append-only history. Erased IDs never re-enter recipient selection. An unsuppressed address may start a fresh opt-in under a new ID. Bounced and complained addresses remain blocked after erasure by a keyed fingerprint.
+
+For a future scheduled workflow, use a dedicated environment and one bounded batch per invocation. Keep the erasure URL separate from the expired-token cleanup and report role. A scheduler is not installed. See [operator privileges and retention](SECURITY.md#subscription-capabilities-and-retention).
 
 ## Checks and build
 
@@ -199,7 +225,7 @@ The suite refuses to run without an explicit `TEST_DATABASE_URL` and never falls
 
 1. Import the repository into Vercel and keep the repository root as the project root.
 2. Use the detected Hono preset and Node.js 24.x. Vercel loads the default Hono export from `index.ts`. Leave build and output overrides unset. The standalone TypeScript build is for local use and CI.
-3. Apply migrations separately and configure the pooled runtime `DATABASE_URL` if the deployment needs database readiness. Deploy and request `/`, `/api/v1/health`, `/api/v1/ready` and `/api/v1/openapi.json` on the deployment URL. Keep `PORT` local.
+3. For an existing deployment upgrading to `0008`, follow the [controlled cutover](#migration-0008-controlled-cutover). Apply migrations separately and configure the pooled runtime `DATABASE_URL` if the deployment needs database readiness. Deploy and request `/`, `/api/v1/health`, `/api/v1/ready` and `/api/v1/openapi.json` on the deployment URL. Keep `PORT` local.
 
 Before public deployment, an operator must complete the [hosting privacy and ingress checklist](SECURITY.md#hosting-checks-before-public-deployment) and record sanitised evidence in issue #10.
 

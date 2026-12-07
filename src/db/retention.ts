@@ -1,3 +1,4 @@
+import { abandonedPending } from './erasure.js';
 import type { SqlExecutor } from './database.js';
 
 export async function cleanExpiredTokens(
@@ -36,15 +37,8 @@ export async function reportAbandonedPending(
   const [result] = await db.query<{ candidates: number }>(
     `SELECT count(*)::int AS candidates FROM (
        SELECT s.id FROM subscribers AS s
-       WHERE s.data->>'status' = 'pending'
-         AND GREATEST(s.created_at, s.confirmation_requested_at, s.confirmation_delivery_expires_at)
-             < statement_timestamp() - $1::int * interval '24 hours'
-         AND NOT EXISTS (
-           SELECT 1 FROM tokens WHERE subscriber_id = s.id
-             AND purpose = 'subscription_confirmation' AND consumed_at IS NULL
-             AND expires_at > statement_timestamp()
-         )
-       ORDER BY GREATEST(s.created_at, s.confirmation_requested_at, s.confirmation_delivery_expires_at), s.id
+       WHERE ${abandonedPending}
+       ORDER BY GREATEST(s.created_at, s.confirmation_requested_at), s.id
        LIMIT $2
      ) AS candidates`,
     [retentionDays, limit],

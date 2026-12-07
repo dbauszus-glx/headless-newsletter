@@ -38,6 +38,8 @@ Public POST budgets use PostgreSQL fixed windows shared across serverless instan
 
 The transactional email interface takes an envelope, HTML and plain-text bodies, and optional headers. It returns a provider message ID. The only adapter in this milestone is an in-memory test and development implementation. Subscriber mutations and their corresponding administrative audit events are atomic. Public events track subscription transitions, while administrative audits record the actor, request and resource ID.
 
+The recipient selector accepts only subscribed records with valid consent. Erasure replaces the document with an immutable tombstone that lacks email and personal fields, and the partial email index covers active records only. Pending erasure batches lock candidates and skip concurrent work. Individual erasure replaces a suppressed address with a keyed fingerprint in the same transaction that removes personal data and capabilities. Signup takes a shared transaction advisory lock before its fingerprint lookup. The operator takes the exclusive counterpart before erasure so signup always sees either the original suppression state or the fingerprint.
+
 ## Distribution and recovery
 
 1. Build the candidate audience in PostgreSQL. Bind an authorised human's approval to the immutable campaign content, sender and audience snapshot. Changing any of these requires fresh approval.

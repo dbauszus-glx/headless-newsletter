@@ -5,6 +5,11 @@ import {
   maintenanceUsage,
   parseMaintenanceCommand,
 } from './maintenance-command.js';
+import {
+  eraseAbandonedPending,
+  eraseSubscriber,
+  pendingRetentionDays,
+} from './erasure.js';
 import { cleanExpiredTokens, reportAbandonedPending } from './retention.js';
 
 async function main() {
@@ -14,29 +19,67 @@ async function main() {
     process.exitCode = 1;
     return;
   }
-  // Maintenance uses its own least-privileged role, never the migration owner.
-  const { DATABASE_URL_MAINTENANCE } = readConfig(process.env);
-  if (!DATABASE_URL_MAINTENANCE)
+  const config = readConfig(process.env);
+  const variable =
+    args.command === 'erase-subscriber' || args.command === 'erase-pending'
+      ? 'DATABASE_URL_ERASURE'
+      : 'DATABASE_URL_MAINTENANCE';
+  const connectionString = config[variable];
+  if (!connectionString)
     throw new ConfigurationError(
-      'DATABASE_URL_MAINTENANCE is required for database maintenance.',
+      `${variable} is required for this maintenance command.`,
     );
   const db = createPostgresDatabase({
-    connectionString: DATABASE_URL_MAINTENANCE,
+    connectionString,
     max: 1,
     statement_timeout: 30000,
   });
   try {
-    const limit = args.limit ?? 500;
-    const result =
-      args.command === 'expired-tokens'
-        ? await cleanExpiredTokens(
-            db,
-            args['grace-days'] ?? 7,
-            limit,
-            randomUUID(),
-          )
-        : await reportAbandonedPending(db, args['retention-days'] ?? 90, limit);
-    console.info(JSON.stringify(result));
+    const requestId = randomUUID();
+    switch (args.command) {
+      case 'expired-tokens':
+        console.info(
+          JSON.stringify(
+            await cleanExpiredTokens(
+              db,
+              args['grace-days'] ?? 7,
+              args.limit ?? 500,
+              requestId,
+            ),
+          ),
+        );
+        break;
+      case 'pending-report':
+        console.info(
+          JSON.stringify(
+            await reportAbandonedPending(
+              db,
+              args['retention-days'] ?? pendingRetentionDays,
+              args.limit ?? 500,
+            ),
+          ),
+        );
+        break;
+      case 'erase-pending':
+        console.info(
+          JSON.stringify(
+            await eraseAbandonedPending(db, args.limit ?? 500, requestId),
+          ),
+        );
+        break;
+      case 'erase-subscriber':
+        console.info(
+          JSON.stringify(
+            await eraseSubscriber(
+              db,
+              args.id,
+              requestId,
+              config.suppressionKeys,
+            ),
+          ),
+        );
+        break;
+    }
   } finally {
     await db.close();
   }

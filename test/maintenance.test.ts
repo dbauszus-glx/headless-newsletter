@@ -3,6 +3,22 @@ import { parseMaintenanceCommand } from '../src/db/maintenance-command.js';
 
 describe('maintenance command parsing', () => {
   it('accepts each command with optional bounded options', () => {
+    expect(parseMaintenanceCommand(['erase-pending', '--limit', '1'])).toEqual({
+      command: 'erase-pending',
+      limit: 1,
+    });
+    expect(
+      parseMaintenanceCommand([
+        'erase-subscriber',
+        '--id',
+        '00000000-0000-4000-8000-000000000001',
+        '--confirm',
+      ]),
+    ).toEqual({
+      command: 'erase-subscriber',
+      id: '00000000-0000-4000-8000-000000000001',
+      confirm: true,
+    });
     expect(parseMaintenanceCommand(['expired-tokens'])).toEqual({
       command: 'expired-tokens',
     });
@@ -27,6 +43,10 @@ describe('maintenance command parsing', () => {
   it.each([
     [[]],
     [['unknown']],
+    [['erase-pending', '--retention-days', '1']],
+    [['erase-pending', '--limit', '1001']],
+    [['erase-subscriber', '--id', '00000000-0000-4000-8000-000000000001']],
+    [['erase-subscriber', '--id', 'invalid', '--confirm']],
     [['expired-tokens', 'pending-report']],
     [['expired-tokens', '--limit', '0']],
     [['expired-tokens', '--limit', '1001']],

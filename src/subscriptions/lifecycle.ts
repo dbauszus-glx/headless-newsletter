@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { SqlExecutor } from '../db/database.js';
 import { confirmationEmail } from './email.js';
 import type { DeliveryOutcome, EmailProvider } from './email.js';
+import type { SuppressionKeys } from './suppression.js';
 import type { SubscriptionInput } from './input.js';
 
 type Action = 'subscribe' | 'confirm' | 'unsubscribe';
@@ -23,12 +24,12 @@ function token() {
   return `hns_${randomBytes(32).toString('base64url')}`;
 }
 
-export function createLifecycle(db: SqlExecutor) {
+export function createLifecycle(db: SqlExecutor, keys?: SuppressionKeys) {
   // All state-changing paths lock the subscriber before touching token rows.
   async function unsubscribe(value: string, audit?: Audit) {
     const [found] = await db.query<{ id: string }>(
       `WITH target AS (
-         SELECT id FROM subscribers WHERE id = $2::uuid
+         SELECT id FROM subscribers WHERE id = $2::uuid AND data->>'status' <> 'erased'
          UNION ALL
          SELECT subscriber_id FROM tokens WHERE token_hash = decode($1, 'hex')
            AND purpose = 'unsubscribe' AND expires_at > clock_timestamp()
@@ -42,6 +43,7 @@ export function createLifecycle(db: SqlExecutor) {
                jsonb_build_object('withdrawnAt', statement_timestamp())),
            updated_at = clock_timestamp()
          FROM target WHERE s.id = target.id
+           AND s.data->>'status' <> 'erased'
            AND (s.data->>'status' IN ('pending', 'subscribed')
                 OR s.data #>> '{consent,withdrawnAt}' IS NULL)
          RETURNING s.id, s.data #>> '{consent,version}' AS consent_version
@@ -91,6 +93,7 @@ export function createLifecycle(db: SqlExecutor) {
       options: SubscriptionOptions,
       provider: EmailProvider,
     ) {
+      if (!keys) throw new Error('Suppression keys are unavailable.');
       const confirmation = token();
       const unsubscribeToken = token();
       const tokenId = crypto.randomUUID();
@@ -100,11 +103,12 @@ export function createLifecycle(db: SqlExecutor) {
              data, confirmation_requested_at, confirmation_delivery_state,
              confirmation_delivery_expires_at, confirmation_delivery_attempts
            )
-           VALUES (jsonb_build_object('email', $1::text, 'status', 'pending',
+           SELECT jsonb_build_object('email', $1::text, 'status', 'pending',
              'consent', jsonb_strip_nulls(jsonb_build_object('requestedAt', statement_timestamp(), 'source', $2::text, 'version', $9::text)),
              'metadata', $3::jsonb, 'confirmationTokenId', $4::uuid), statement_timestamp(), 'sending',
-             statement_timestamp() + $7::int * interval '1 hour', 1)
-           ON CONFLICT (lower((data->>'email') COLLATE "C")) DO UPDATE SET
+             statement_timestamp() + $7::int * interval '1 hour', 1
+           WHERE subscription_identity_allowed($10::jsonb)
+           ON CONFLICT (lower((data->>'email') COLLATE "C")) WHERE erased_at IS NULL DO UPDATE SET
              data = subscribers.data || jsonb_build_object('status', 'pending',
                'consent', EXCLUDED.data->'consent', 'confirmationTokenId', $4::uuid),
              updated_at = clock_timestamp(), confirmation_requested_at = EXCLUDED.confirmation_requested_at,
@@ -146,6 +150,7 @@ export function createLifecycle(db: SqlExecutor) {
           options.confirmationHours,
           digest(unsubscribeToken),
           options.consentVersion,
+          JSON.stringify(keys.proofs(input.email)),
         ],
       );
       if (!pending) return;
