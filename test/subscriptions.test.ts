@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/api.js';
+import { generateToken } from '../src/auth/tokens.js';
+import type { SqlExecutor } from '../src/db/database.js';
 import { readConfig } from '../src/config.js';
 import { confirmationEmail } from '../src/subscriptions/email.js';
 import { metadataSchema, subscribeSchema } from '../src/subscriptions/input.js';
@@ -127,21 +129,188 @@ describe('subscription hosting controls', () => {
     ).toBe('http://127.0.0.1:3000');
   });
 
-  it('omits synthetic link tokens and URLs from application logs', async () => {
-    const app = createApp({ NODE_ENV: 'test' });
-    for (const path of ['/api/v1/confirm', '/api/v1/unsubscribe']) {
-      const res = await app.request(`${path}?token=${confirmation}`);
-      expect(res.status).toBe(200);
-      expect(res.headers.get('Cache-Control')).toBe('no-store');
-      expect(res.headers.get('Referrer-Policy')).toBe('no-referrer');
-      expect(await res.text()).toContain(confirmation);
-    }
-    const logs = JSON.stringify([
-      vi.mocked(console.info).mock.calls,
-      vi.mocked(console.error).mock.calls,
-    ]);
-    expect(logs).toContain('http_request');
-    expect(logs).not.toContain(confirmation);
-    expect(logs).not.toContain('/api/v1/');
+  const unsubscribe = `hns_${'B'.repeat(42)}A`;
+  const queryMarker = 'synthetic-query-marker';
+  const bodyMarker = 'synthetic-body-marker';
+  const bearer = generateToken().token;
+  const headers = { Authorization: `Bearer ${bearer}` };
+  const sensitive = [
+    confirmation,
+    unsubscribe,
+    queryMarker,
+    bodyMarker,
+    bearer,
+    synthetic.email,
+  ];
+  const driverError = () => new Error(sensitive.join(' '));
+  const queryReturning = (rows: Record<string, unknown>[]): SqlExecutor => ({
+    async query<T>() {
+      return rows as T[];
+    },
   });
+
+  function expectProtected(response: Response, status: number) {
+    expect(response.status).toBe(status);
+    expect(response.headers.get('Cache-Control')).toBe('no-store');
+    expect(response.headers.get('Referrer-Policy')).toBe('no-referrer');
+    expect(response.headers.has('Location')).toBe(false);
+  }
+
+  function expectSafeOutput(value: string) {
+    for (const marker of sensitive) expect(value).not.toContain(marker);
+    expect(value).not.toContain('/api/v1/');
+  }
+
+  function expectSafeLogs() {
+    const calls = [
+      ...vi.mocked(console.info).mock.calls,
+      ...vi.mocked(console.error).mock.calls,
+    ];
+    expect(calls.length).toBeGreaterThan(0);
+    for (const call of calls) {
+      expect(call).toHaveLength(1);
+      const entry = JSON.parse(String(call[0]));
+      const allowedFields =
+        entry.event === 'http_request'
+          ? ['durationMs', 'event', 'requestId', 'status']
+          : ['event', 'requestId'];
+      expect(Object.keys(entry).sort()).toEqual(allowedFields);
+      expectSafeOutput(String(call[0]));
+    }
+  }
+
+  it.each([
+    ['/api/v1/confirm', confirmation],
+    ['/api/v1/unsubscribe', unsubscribe],
+  ])(
+    'protects %s and displays only a same-origin POST form',
+    async (path, token) => {
+      const app = createApp({ NODE_ENV: 'test' });
+      const res = await app.request(
+        `${path}?token=${token}&debug=${queryMarker}`,
+        { headers },
+      );
+      expectProtected(res, 200);
+      const html = await res.text();
+      expect(html).toContain(`<form method="post" action="${path}">`);
+      expect(html).toContain(`name="token" value="${token}"`);
+      expect(html).not.toContain(queryMarker);
+      expect(html).not.toContain(bearer);
+      const invalid = await app.request(
+        `${path}?token=${token}&token=${queryMarker}`,
+        { headers },
+      );
+      expectProtected(invalid, 400);
+      expectSafeOutput(await invalid.text());
+      expectSafeLogs();
+    },
+  );
+
+  it.each(['urlencoded', 'multipart'])(
+    'protects an RFC 8058 %s POST without echoing the token',
+    async (encoding) => {
+      const db = queryReturning([{ accepted: true }]);
+      const app = createApp({ NODE_ENV: 'test' }, undefined, undefined, { db });
+      const body =
+        encoding === 'multipart' ? new FormData() : new URLSearchParams();
+      body.set('List-Unsubscribe', 'One-Click');
+      const res = await app.request(
+        `/api/v1/unsubscribe/one-click?token=${unsubscribe}&debug=${queryMarker}`,
+        {
+          method: 'POST',
+          headers,
+          body,
+        },
+      );
+      expectProtected(res, 200);
+      expect(res.headers.get('Content-Type')).toContain('application/json');
+      expectSafeOutput(await res.text());
+      expectSafeLogs();
+    },
+  );
+
+  it('keeps one-click validation and database errors generic', async () => {
+    const db: SqlExecutor = {
+      async query() {
+        throw driverError();
+      },
+    };
+    const app = createApp({ NODE_ENV: 'test' }, undefined, undefined, { db });
+    const path = `/api/v1/unsubscribe/one-click?token=${unsubscribe}&debug=${queryMarker}`;
+    for (const [value, status] of [
+      [bodyMarker, 400],
+      ['One-Click', 500],
+    ] as const) {
+      const res = await app.request(path, {
+        method: 'POST',
+        headers,
+        body: new URLSearchParams({ 'List-Unsubscribe': value }),
+      });
+      expectProtected(res, status);
+      expectSafeOutput(await res.text());
+    }
+    expectSafeLogs();
+  });
+
+  it.each(['reservation', 'provider'])(
+    'redacts bearer authentication and deferred %s failures',
+    async (failure) => {
+      const work: Promise<void>[] = [];
+      const provider = { send: vi.fn().mockRejectedValue(driverError()) };
+      const db: SqlExecutor = {
+        query<T extends Record<string, unknown>>(sql: string) {
+          if (sql.includes('INSERT INTO subscription_request_budgets'))
+            return queryReturning([{ accepted: true }]).query<T>(sql);
+          if (failure === 'provider')
+            return queryReturning([{ id: crypto.randomUUID() }]).query<T>(sql);
+          throw driverError();
+        },
+      };
+      const app = createApp(
+        readConfig({
+          NODE_ENV: 'test',
+          SUBSCRIPTION_SENDER: 'sender@example.test',
+          SUBSCRIPTION_PUBLIC_BASE_URL: 'https://api.example.test',
+          SUBSCRIPTION_ORGANISATION: 'Synthetic newsletter',
+        }),
+        undefined,
+        undefined,
+        { db, provider, waitUntil: (promise) => work.push(promise) },
+      );
+
+      const denied = await app.request(
+        `/api/v1/credentials?debug=${queryMarker}`,
+        { headers },
+      );
+      expectProtected(denied, 401);
+      expectSafeOutput(await denied.text());
+      const res = await app.request(`/api/v1/subscribe?debug=${queryMarker}`, {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...synthetic, metadata: { note: bodyMarker } }),
+      });
+      expectProtected(res, 202);
+      expectSafeOutput(await res.text());
+      expect(work).toHaveLength(1);
+      await Promise.all(work);
+      if (failure === 'reservation') {
+        expect(provider.send).not.toHaveBeenCalled();
+        expect(console.error).toHaveBeenCalledWith(
+          JSON.stringify({
+            event: 'subscription_request_failed',
+            requestId: res.headers.get('X-Request-Id'),
+          }),
+        );
+      } else {
+        expect(provider.send).toHaveBeenCalledOnce();
+        const message = provider.send.mock.calls[0]?.[0];
+        const tokens = message.text.match(/hns_[A-Za-z0-9_-]{43}/g);
+        expect(tokens).toHaveLength(2);
+        const logs = JSON.stringify(vi.mocked(console.info).mock.calls);
+        for (const token of tokens) expect(logs).not.toContain(token);
+        expect(console.error).not.toHaveBeenCalled();
+      }
+      expectSafeLogs();
+    },
+  );
 });

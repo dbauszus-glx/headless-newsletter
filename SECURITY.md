@@ -46,17 +46,65 @@ Use ingress rate controls for per-client fairness and protection against denial 
 Run the explicit [database maintenance command](README.md#database-maintenance) to delete tokens expired beyond the configured grace period, seven days by default. It keeps active unsubscribe links usable and writes one count-only audit event per batch. Use a separate least-privileged database role through `DATABASE_URL_MAINTENANCE` and keep that direct URL out of deployment variables and workflow logs. The command does not fall back to the migration URL. The pending report is read-only and returns only a bounded count. Keep pending records and consent history until the retention and erasure decisions in [#16](https://github.com/dbauszus-glx/headless-newsletter/issues/16) are approved. Keep suppression evidence out of pending cleanup. No cleanup cron is installed.
 
 
+Signup performs validation and shared abuse-budget checks before returning an accepted response. Address lookup, reservation and provider latency stay off the response path. Background failures log only an event name and request ID. A worker interrupted after reservation leaves the attempt held in PostgreSQL.
+
 ## Hosting checks before public deployment
 
-The application omits route paths, query strings and form bodies from request logs. Tests verify `Cache-Control: no-store` and `Referrer-Policy: no-referrer` on token-bearing pages. These controls do not change hosting telemetry. Vercel documents a **Search Params** field in Runtime Logs, plan-dependent retention, and a `proxy.path` field that can include query strings in Log Drains. Treat this as a potential exposure until the project has been verified. [Vercel Runtime Logs](https://vercel.com/docs/logs/runtime) · [Log Drain fields](https://vercel.com/docs/drains/reference/logs)
+Application request logs contain the event name, generated request ID, HTTP status and duration. They omit URLs, query strings, authorization, request bodies, subscriber addresses and exception details. Confirmation and unsubscribe GETs put the capability only in the hidden field of a same-origin POST form. Invalid links, one-click replies and error responses omit it. The application sends `Cache-Control: no-store` and `Referrer-Policy: no-referrer` on these routes and issues no redirects. The credential CLI intentionally returns new credentials to operator stdout once. Keep that output out of logs.
 
-A hosting operator must complete and record these checks for [issue #10](https://github.com/dbauszus-glx/headless-newsletter/issues/10) before public deployment:
+HTTP headers and application redaction cannot redact hosting telemetry. Vercel Runtime Logs documents **Search Params** and plan-dependent retention. Log Drain `proxy.path` can include query strings. RFC 8058 requires a URL with enough information to withdraw the subscription, so the one-click capability remains in the URL. Treat it as sensitive even though it cannot confirm a subscription. [Vercel Runtime Logs](https://vercel.com/docs/logs/runtime) · [Log Drain fields](https://vercel.com/docs/drains/reference/logs) · [RFC 8058](https://www.rfc-editor.org/rfc/rfc8058.html)
 
-1. In an isolated existing preview, use generated, unissued synthetic tokens with the confirm GET, unsubscribe GET and one-click POST. Verify HTTPS and the response headers. Keep the synthetic markers out of shared reports.
-2. Look for those markers in Runtime Logs details, Firewall and Observability, any CDN or reverse proxy, Log Drains and third-party APM or error reporting. Check query strings, request bodies, authorization and referrer capture, including redirects and forwarded headers.
-3. Configure available exclusion or redaction at each layer, disable unnecessary drains or body collection, restrict access, and record effective retention and deletion procedures for the project plan and all downstream copies. Repeat the probe after changes. If a hosting layer retains raw tokens and cannot be configured to exclude them, keep the public deployment gate open and decide how to mitigate the exposure.
-4. Verify ingress protection separately so per-client abuse controls do not reintroduce a shared lockout for valid unsubscribe requests. Record results, the tested deployment and remaining risks without storing test URLs, token values or subscriber data in the issue.
+### Reproduce the probes
 
-The project’s Vercel settings, retention and downstream telemetry have not been verified in this PR. No hosting changes were made.
+Use an existing, authorised Vercel preview of the commit under test. Verify that it connects to an isolated non-production database and has no live mail provider. The one-click POST can increment the preview's unmatched-token budget. Use the canonical HTTPS origin. If the preview uses Deployment Protection, use an existing approved access mechanism. The example optionally accepts an already configured automation bypass secret through the environment. Keep the script output in a private terminal. It includes synthetic markers for searching telemetry.
 
-Signup performs only validation and shared abuse-budget checks before returning an accepted response. Address lookup, reservation and provider latency stay off the response path. Background failures log only an event name and request ID. A worker interrupted after reservation leaves the attempt held in PostgreSQL.
+```sh
+PREVIEW_ORIGIN=https://your-existing-preview.vercel.app node --input-type=module <<'JS'
+import { randomBytes } from 'node:crypto';
+
+const origin = new URL(process.env.PREVIEW_ORIGIN);
+if (origin.protocol !== 'https:' || origin.href !== `${origin.origin}/`) {
+  throw new Error('Use the canonical HTTPS preview origin only.');
+}
+
+for (const [method, path] of [
+  ['GET', '/api/v1/confirm'],
+  ['GET', '/api/v1/unsubscribe'],
+  ['POST', '/api/v1/unsubscribe/one-click'],
+]) {
+  const marker = `hns_${randomBytes(32).toString('base64url')}`;
+  const url = new URL(path, origin);
+  url.searchParams.set('token', marker);
+  const bypass = process.env.VERCEL_AUTOMATION_BYPASS_SECRET;
+  const response = await fetch(url, {
+    method,
+    redirect: 'manual',
+    headers: bypass ? { 'x-vercel-protection-bypass': bypass } : {},
+    body: method === 'POST'
+      ? new URLSearchParams({ 'List-Unsubscribe': 'One-Click' })
+      : undefined,
+  });
+  console.log({
+    method, path, marker,
+    requestId: response.headers.get('x-request-id'),
+    status: response.status,
+    cacheControl: response.headers.get('cache-control'),
+    referrerPolicy: response.headers.get('referrer-policy'),
+    hasLocation: response.headers.has('location'),
+  });
+  await response.body?.cancel();
+}
+JS
+```
+
+Expect `200`, `no-store`, `no-referrer` and no `Location` on all three responses. These tokens are unissued. A GET can render a form for a well-formed token without recognising it, and an unmatched one-click token gets the generic response within its budget. If the ingress layer blocks or redirects a probe or the budget is exhausted, record the outcome and repeat on the authorised preview with an available budget. Avoid following redirects that might carry query strings.
+
+### Operator checks and evidence
+
+- [ ] **Runtime Logs and retention.** Correlate the probes by time, method and request ID. Inspect request details, including Search Params, and record whether raw markers appear. Record access controls, effective retention for the project plan, and deletion or expiry procedures.
+- [ ] **Firewall, Observability and ingress.** Inspect events, traces and any exported request metadata for the markers. Verify per-client limits on signup and confirmation so one client cannot exhaust their shared application budgets. Check both unsubscribe POST paths for volumetric protection without a shared lockout for valid capabilities. Verify HTTPS and canonical routing without redirects that forward token queries.
+- [ ] **Log Drains and downstream integrations.** Check each configured drain, edge or CDN proxy, APM and error-reporting destination. Inspect query, header, form-body and referrer capture settings, including any copies retained after redaction. Record destinations by category, who has access and how long they retain data.
+- [ ] **Mitigate and repeat.** Verify exclusions or redaction where available, minimise retention and disable unnecessary capture. Repeat probes after changes. If raw capabilities remain visible or a layer cannot be checked, record the residual risk and keep the public deployment gate open.
+- [ ] **Record only sanitised evidence.** In the issue, record commit or deployment ID, environment, date, route templates, status and header outcomes, affected telemetry layers, effective retention, controls verified, and open risks with owners. Omit markers, query strings, full probe URLs, response bodies, credential values and raw log excerpts or screenshots.
+
+Track operator verification and the public deployment gate in [issue #10](https://github.com/dbauszus-glx/headless-newsletter/issues/10).
