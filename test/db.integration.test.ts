@@ -121,6 +121,72 @@ describe('PostgreSQL foundation', () => {
     );
   });
 
+  it('requires the new signup conflict target after the 0008 index cutover', async () => {
+    const legacySchema = `test_${randomUUID().replaceAll('-', '')}`;
+    await admin.query(`CREATE SCHEMA "${legacySchema}"`);
+    const legacy = createPostgresDatabase({
+      connectionString: testUrl,
+      options: `-c search_path=${legacySchema}`,
+    });
+    try {
+      for (const name of migrationNames.filter(
+        (name) => name.slice(0, 4) < '0008',
+      )) {
+        await legacy.query(await readFile(new URL(name, directory), 'utf8'));
+      }
+      // The previous application inferred a unique index with no predicate.
+      const legacySignup = (email: string) =>
+        legacy.query(
+          `INSERT INTO subscribers (data)
+         VALUES (jsonb_build_object('email', $1::text, 'status', 'pending'))
+         ON CONFLICT (lower((data->>'email') COLLATE "C")) DO UPDATE SET data = EXCLUDED.data
+         RETURNING id`,
+          [email],
+        );
+      const existingEmail = 'compat-existing@example.test';
+      const existing = await legacySignup(existingEmail);
+      expect(existing).toHaveLength(1);
+      expect(await legacySignup(existingEmail)).toEqual(existing);
+
+      await legacy.query(
+        await readFile(
+          new URL('0008_subscriber_erasure.sql', directory),
+          'utf8',
+        ),
+      );
+      await expect(legacySignup(existingEmail)).rejects.toMatchObject({
+        code: '42P10',
+      });
+      await expect(
+        legacySignup('compat-new@example.test'),
+      ).rejects.toMatchObject({ code: '42P10' });
+
+      const provider = createMemoryEmailProvider();
+      await createLifecycle(legacy, syntheticKeys).requestSubscription(
+        { email: existingEmail, consent: true },
+        {
+          organisation: 'Synthetic News',
+          sender: 'news@example.test',
+          baseUrl: 'https://api.example.test',
+          confirmationHours: 24,
+          cooldownSeconds: 900,
+          consentVersion: 'v1',
+        },
+        provider,
+      );
+      expect(provider.messages).toHaveLength(1);
+      expect(
+        await legacy.query(
+          "SELECT id FROM subscribers WHERE data->>'email' = $1",
+          [existingEmail],
+        ),
+      ).toEqual(existing);
+    } finally {
+      await legacy.close();
+      await admin.query(`DROP SCHEMA "${legacySchema}" CASCADE`);
+    }
+  });
+
   it('migrates full existing documents and allows withdrawal without losing data', async () => {
     const legacySchema = `test_${randomUUID().replaceAll('-', '')}`;
     await admin.query(`CREATE SCHEMA "${legacySchema}"`);
