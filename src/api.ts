@@ -70,6 +70,7 @@ export function createApp(
     const started = performance.now();
     c.header('X-Request-Id', c.var.requestId);
     await next();
+    // Keep this allowlist independent of request URLs, headers, bodies and errors.
     const entry = JSON.stringify({
       event: 'http_request',
       requestId: c.var.requestId,

@@ -201,6 +201,8 @@ The suite refuses to run without an explicit `TEST_DATABASE_URL` and never falls
 2. Use the detected Hono preset and Node.js 24.x. Vercel loads the default Hono export from `index.ts`. Leave build and output overrides unset. The standalone TypeScript build is for local use and CI.
 3. Apply migrations separately and configure the pooled runtime `DATABASE_URL` if the deployment needs database readiness. Deploy and request `/`, `/api/v1/health`, `/api/v1/ready` and `/api/v1/openapi.json` on the deployment URL. Keep `PORT` local.
 
+Before public deployment, an operator must complete the [hosting privacy and ingress checklist](SECURITY.md#hosting-checks-before-public-deployment) and record sanitised evidence in issue #10.
+
 See [Vercel's Hono deployment guide](https://vercel.com/docs/frameworks/backend/hono).
 
 ## Project docs
