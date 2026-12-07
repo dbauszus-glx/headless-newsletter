@@ -12,8 +12,7 @@ export function readSuppressionKeys(encoded?: string, active?: string) {
   try {
     const keys = keyringSchema.parse(JSON.parse(encoded ?? ''));
     const entries = Object.entries(keys);
-    if (!active || !Object.hasOwn(keys, active) || entries.length > 16)
-      throw new Error();
+    if (!active || !Object.hasOwn(keys, active)) throw new Error();
     const sign = (key: string, value: string) =>
       createHmac('sha256', Buffer.from(key, 'hex')).update(value).digest('hex');
     return {

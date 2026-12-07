@@ -16,6 +16,24 @@ describe('suppression keyring', () => {
     expect(proofs?.new?.fingerprint).not.toBe(proofs?.new?.verifier);
   });
 
+  it('retains historical key proofs after more than sixteen rotations', () => {
+    const entries = Array.from({ length: 18 }, (_, index) => [
+      `key-${index}`,
+      index.toString(16).padStart(2, '0').repeat(32),
+    ]);
+    const keys = readSuppressionKeys(
+      JSON.stringify(Object.fromEntries(entries)),
+      'key-17',
+    );
+    expect(keys?.active).toBe('key-17');
+    const proofs = keys?.proofs('synthetic@example.test') ?? {};
+    expect(Object.keys(proofs)).toHaveLength(18);
+    expect(proofs['key-0']?.fingerprint).toMatch(/^[a-f0-9]{64}$/);
+    expect(proofs['key-17']?.fingerprint).not.toBe(
+      proofs['key-0']?.fingerprint,
+    );
+  });
+
   it('rejects incomplete or invalid keyrings without disclosing values', () => {
     expect(() =>
       readConfig({

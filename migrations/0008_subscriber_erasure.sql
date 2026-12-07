@@ -8,7 +8,7 @@ LANGUAGE sql IMMUTABLE SET search_path FROM CURRENT AS $$
         'withdrawnAt', CASE WHEN document #>> '{consent,withdrawnAt}' ~ timestamp_pattern THEN document #>> '{consent,withdrawnAt}' END,
         'version', CASE WHEN document #>> '{consent,version}' ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$' THEN document #>> '{consent,version}' END
     )))
-    FROM (VALUES ('^[0-9]{4}-[0-9]{2}-[0-9]{2}([T ][0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,6})?(Z|[+-][0-9]{2}(:[0-9]{2})?))?$')) AS formats(timestamp_pattern);
+    FROM (VALUES ('^[0-9]{4}-[0-9]{2}-[0-9]{2}([T ][0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?(Z|[+-][0-9]{2}(:[0-9]{2})?))?$')) AS formats(timestamp_pattern);
 $$;
 
 ALTER TABLE subscribers

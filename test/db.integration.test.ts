@@ -1837,6 +1837,12 @@ describe('subscriber lifecycle', () => {
         })
       ).status,
     ).toBe(404);
+    const confirmedAt = '2026-01-01T00:00:00.123456789Z';
+    await db.query(
+      `UPDATE subscribers SET data = jsonb_set(data, '{consent,confirmedAt}', to_jsonb($2::text))
+       WHERE id = $1`,
+      [row.id, confirmedAt],
+    );
     const requestId = randomUUID();
     expect(await eraseSubscriber(db, row.id, requestId)).toEqual({ erased: 1 });
     expect(await eraseSubscriber(db, row.id, randomUUID())).toEqual({
@@ -1858,7 +1864,7 @@ describe('subscriber lifecycle', () => {
         status: 'erased',
         consent: {
           requestedAt: row.data.consent?.requestedAt,
-          confirmedAt: row.data.consent?.confirmedAt,
+          confirmedAt,
           version: 'v1',
         },
       },
