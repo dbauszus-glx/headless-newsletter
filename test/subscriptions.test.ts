@@ -258,7 +258,7 @@ describe('subscription hosting controls', () => {
       const work: Promise<void>[] = [];
       const provider = { send: vi.fn().mockRejectedValue(driverError()) };
       const db: SqlExecutor = {
-        query<T>(sql: string) {
+        query<T extends Record<string, unknown>>(sql: string) {
           if (sql.includes('INSERT INTO subscription_request_budgets'))
             return queryReturning([{ accepted: true }]).query<T>(sql);
           if (failure === 'provider')
